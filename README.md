@@ -1,0 +1,110 @@
+## How it works
+
+The V3 only sees about 2.4 MHz at a time. Sweep tools retune hop by hop across the range, average the power in each frequency bin over an integration interval, and write one row per hop. Stack the full sweeps over time and you have a 2D array: frequency on one axis, time on the other, power as intensity.
+
+## 1. Hardware and placement
+
+- **Antenna:** the dipole kit that came with the V3 is fine for a first test. For a full 25 MHz–1.7 GHz portrait, a discone is the standard wideband choice. Mount it outside, as high as you can, and away from the house's switching power supplies.
+- **Your elevation cuts both ways.** You'll hear a lot, but strong FM broadcast signals can overload the tuner and paint fake intermod signals across the image.
+  - Use fixed gain, not AGC.
+  - Add an FM bandstop filter.
+  - Quick test for fakes: drop the gain 10 dB. Real signals drop about 10 dB; spurs drop much more or vanish.
+- **Host:** a Pi or an old laptop running unattended. Put the dongle on a USB extension away from the computer so you don't capture its noise.
+- **Dongle:** a 24-hour capture ties it up, which is another argument for buying a second one.
+
+## 2. Capture
+
+Run a single pass first and time it:
+
+```
+rtl_power -f 24M:1700M:250k -g 30 -c 25% -1 test.csv
+```
+
+Then run the real capture:
+
+```
+rtl_power -f 24M:1700M:250k -g 30 -c 25% -i 60 -e 24h survey.csv
+```
+
+- `-f start:stop:bin` sets the range and bin width.
+- `-c` crops the rolled-off edges of each hop.
+- `-i` is the integration interval. If one pass takes longer than `-i`, rows just arrive slower, so set `-i` close to your measured pass time.
+- At 250 kHz bins you get about 6,700 columns. One row a minute for 24 hours lands around 100 MB of CSV, so gzip it.
+
+**Sweeper options:**
+
+| Tool                                                         | What it's good for                                           |
+| ------------------------------------------------------------ | ------------------------------------------------------------ |
+| **rtl_power**                                                | Ships with the rtl-sdr package. QSpectrumAnalyzer's docs recommend Keenerd's fork, saying the osmocom build of rtl_power is broken, especially with cropping. Check your output for banding at hop edges either way. |
+| **[rtl_power_fftw](https://github.com/AD-Vega/rtl-power-fftw)** | Built at a Slovenian astronomical society; it uses the much faster FFTW library and runs acquisition and FFT in separate threads. One catch: it doesn't stitch overlapping hops, so overlap handling is up to you. It's also the right tool if you later do the hydrogen-line project. |
+| **[soapy_power](https://github.com/xmikos/soapy_power)**     | Python, built on SoapySDR. It can write rtl_power-format output, lets you choose the FFT window and overlap, and applies fixes for RTL-SDR quirks. |
+| **Your own sweeper**                                         | pyrtlsdr + numpy with Welch averaging, writing `.npy` or Parquet. Probably where you'll end up, since you'd control windowing, overlap, and storage directly. |
+
+## 3. Render
+
+**Off-the-shelf renderers for rtl_power CSV:**
+
+- **[keenerd heatmap.py](https://github.com/keenerd/rtl-sdr-misc)** is the original.
+  - It reads plain or gzipped CSV and has options for palette, dB limits, time ticks, time compression, and slicing by frequency range or time window.
+  - Gotcha: it calls `Image.ANTIALIAS` and the font `getsize` method. Both were removed in Pillow 10, so the labeling step crashes on current installs. Patch those two calls or pin `pillow<10`.
+  - It also draws pixel by pixel in pure Python, so large files are slow.
+- **[CGrassin/rtl_power_scripts](https://github.com/CGrassin/rtl_power_scripts)**: keenerd's heatmap plus a flatten script that collapses the data to 1D, grouped by frequency or by time. Useful for a "busiest bands" chart alongside the portrait.
+
+**Live exploration before you commit to a 24-hour run:**
+
+- **[QSpectrumAnalyzer](https://github.com/xmikos/qspectrumanalyzer)**: a PyQtGraph GUI over soapy_power, rtl_power, and rtl_power_fftw. For consistent results it recommends turning off AGC and setting crop to 20% or more.
+- **[Spektrum](https://github.com/pavels/spektrum)**: has max/min hold, and its relative mode pairs with a wideband noise source to measure filter response and antenna VSWR. That's the bench-instrument idea from the earlier list.
+
+
+
+Sources:
+
+- [QSpectrumAnalyzer (GitHub)](https://www.github.com/xmikos/qspectrumanalyzer) · [QSpectrumAnalyzer (PyPI)](https://pypi.org/project/qspectrumanalyzer)
+- [soapy_power (PyPI)](https://pypi.python.org/pypi/soapy_power)
+- [rtl_power_fftw — RTL-SDR.com](https://www.rtl-sdr.com/?p=10563) · [rtl_power_fftw man page](https://github.com/AD-Vega/rtl-power-fftw/blob/master/doc/rtl_power_fftw.1.md)
+- [keenerd heatmap.py](https://raw.githubusercontent.com/keenerd/rtl-sdr-misc/master/heatmap/heatmap.py)
+- [rtl-gopow (GitHub)](https://www.github.com/dhogborg/rtl-gopow) · [rtl-gopow (ecosyste.ms)](https://awesome.ecosyste.ms/projects/github.com%2Fdhogborg%2Frtl-gopow)
+- [CGrassin/rtl_power_scripts](https://github.com/CGrassin/rtl_power_scripts)
+- [Spektrum — RTL-SDR.com](https://www.rtl-sdr.com/spektrum-new-rtl-sdr-spectrum-analyzer-software/comment-page-161)
+
+
+## What already exists
+
+1. "Show me everything around me" dashboards
+- Intercept (smittix) is the closest match. It's a free web dashboard that wraps proven decoders: rtl_433 (200+ device types like weather stations, tire-pressure sensors and IoT gadgets),
+  dump1090 for aircraft, AIS for ships, pagers, APRS and satellites. It's actively developed, and there's an Adafruit guide for running it on a Raspberry Pi. It shows you what's happening now;
+  it doesn't build up history.                                                                    Kismet turns rtl_433, ADS-B, AIS and utility-meter (rtlamr) output into a device inventory,
+  with one record per thing it hears. This is the nearest thing to "a list of what's around me."  OpenWebRX+, BrowSDR and Cascade-SDR are browser-based receivers with built-in decoders.
+                                                                                                   Claude controlling the radio (MCP servers)
+- AetherLink-SDR-MCP (pip install aetherlink) gives Claude tools for ADS-B, AIS, pagers, scanning the 315/433/868/915 MHz bands and FFT spectrum analysis. It also has a mock mode that replays
+  recordings.                                                                                     sdr-mcp offers spectrum, waterfall, FM audio and a station database. shack-mcp is aimed at ham
+  radio.                                                                                          These control the radio live. None of them keeps a long-term history.
+                                                                                                   Logging to a database
+- rtl_433 can send its output straight to MQTT or InfluxDB, with Grafana for charts. This is well documented (Hackaday, rtl-sdr.com). The limitation is that it only logs devices it already has
+  a decoder for.                                                                                 
+4. Identifying unknown signals
+- Universal Radio Hacker is the standard tool for picking apart unknown remotes and sensors.
+- sigidwiki and ARTEMIS are reference catalogs for matching a signal to what it probably is.
+- Mike Ossmann's Black Hat 2017 paper describes the overall approach (sweep, then detect, then classify) and is worth reading.
+                                                                                                Long-term spectrum monitoring
+- Specmon logs spectrum activity over long periods on a schedule and makes daily plots, but it doesn't alert on new signals. The rest of what I found here is academic work (RadioHound,
+  crowdsourced anomaly detection) rather than tools you can install.                           
+
+## The gap
+
+Nothing ties all of this together into:
+1. one store that holds both sweep data and decoded devices, over weeks;
+2. a learned "normal" for your location, with alerts like "a new transmitter appeared at 912 MHz on Tuesday nights";
+3. leftover signals that no decoder recognized, matched against band plans and sigidwiki;
+4. a way for me to query that history, not just control the radio live.
+
+That's a fairly small layer to build on top of existing tools. There's no reason to rewrite decoders or a dashboard.
+
+## Two constraints to plan around
+
+- The V3 can only receive. You can see control signals like garage remotes, key fobs and sensors, but you can't send any. That's also the safer position legally. Be aware that in the US, sharing or acting on the contents of some transmissions (pager messages, cellular) can be restricted even when receiving them is legal.
+- Only one program can use the dongle at a time. That's a known problem with the MCP servers too. A single dongle has to take turns between sweeps and decoders, which is another argument for the second dongle your README mentions.
+
+## Suggested next step
+
+Spend an evening with Intercept (or rtl_433 alone) plus AetherLink to see how much they already cover. Then build only the missing layer here in sdr-sweeper: a scheduler that takes turns on the dongle, one SQLite or Parquet store, and tools I can query.
