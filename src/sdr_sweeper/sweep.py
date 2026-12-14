@@ -1,18 +1,25 @@
 # Copyright 2026 Harold Martin
 # SPDX-License-Identifier: Apache-2.0
-"""Sweep a wide frequency range with rtl_power and pick out the signals.
+"""Sweep a wide frequency range and pick out the signals.
 
-The dongle only sees ~2.4 MHz at a time, so rtl_power retunes hop by hop and
-averages the power in each bin. After one pass, every bin is compared against
-the local noise floor (a low percentile of its neighbors), and runs of bins
-that stand well above it become signals, each tagged with its likely band.
+The dongle only sees ~2.4 MHz at a time, so the sweep engine retunes hop by hop
+and averages the power in each bin. After one pass, every bin is compared
+against the local noise floor (a low percentile of its neighbors), and runs of
+bins that stand well above it become signals, each tagged with its likely band.
+
+Two engines write the same rtl_power CSV format:
+
+- ``soapy_power`` (default): Welch averaging with a Hann window, crop of the
+  rolled-off hop edges, and constant detrend to cancel the DC spike at each
+  hop's center, which would otherwise look like a signal every few MHz.
+- ``rtl_power``: ships with librtlsdr. Some guides report that the osmocom
+  build mishandles cropping, so check its output for banding at hop edges.
 """
 
 from __future__ import annotations
 
 import bisect
 import math
-import shutil
 import subprocess
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -20,6 +27,7 @@ from typing import TYPE_CHECKING
 
 from sdr_sweeper import bands, store
 from sdr_sweeper.models import Bin, Signal
+from sdr_sweeper.tools import find_tool, log_summary, missing_note
 
 if TYPE_CHECKING:
     import sqlite3
@@ -27,18 +35,21 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 CSV_FIXED_FIELDS = 6  # date, time, Hz low, Hz high, Hz step, samples
+ENGINES = ("soapy_power", "rtl_power")
 
 
 @dataclass(frozen=True, slots=True)
 class SweepSettings:
-    """Range, resolution and receiver settings for one rtl_power pass."""
+    """Range, resolution and receiver settings for one sweep."""
 
     start_hz: int = 24_000_000
     stop_hz: int = 1_700_000_000
     bin_hz: int = 250_000
     gain: float = 30.0
-    interval_s: int = 10
-    crop: float = 0.25
+    interval_s: int = 10  # total integration time for the whole pass
+    crop: float = 0.25  # fraction of each hop's rolled-off edges to discard
+    engine: str = "soapy_power"
+    sample_rate: int = 2_400_000  # soapy_power only; 2.4 MS/s is stable on RTL-SDR
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,10 +167,39 @@ def find_signals(bins: list[Bin], detect: DetectSettings | None = None) -> list[
     return signals
 
 
-def build_command(rtl_power: str, settings: SweepSettings, out_csv: Path) -> list[str]:
-    """Build the rtl_power argument list for a single pass."""
+def build_command(program: str, settings: SweepSettings, out_csv: Path) -> list[str]:
+    """Build the argument list for one pass with ``settings.engine``."""
+    if settings.engine == "soapy_power":
+        return [
+            program,
+            "-d",
+            "driver=rtlsdr",
+            "-f",
+            f"{settings.start_hz}:{settings.stop_hz}",
+            "-B",
+            str(settings.bin_hz),
+            "-r",
+            str(settings.sample_rate),
+            "-g",
+            f"{settings.gain:g}",
+            "-k",
+            f"{settings.crop * 100:g}",
+            "-T",
+            str(settings.interval_s),
+            "-u",
+            "1",
+            "-D",
+            "constant",
+            "-F",
+            "rtl_power",
+            "-O",
+            str(out_csv),
+        ]
+    if settings.engine != "rtl_power":
+        msg = f"unknown sweep engine {settings.engine!r}; choose from {ENGINES}"
+        raise ValueError(msg)
     return [
-        rtl_power,
+        program,
         "-f",
         f"{settings.start_hz}:{settings.stop_hz}:{settings.bin_hz}",
         "-g",
@@ -179,18 +219,22 @@ def capture(
     raw_dir: Path,
     detect: DetectSettings | None = None,
 ) -> SweepResult:
-    """Run one rtl_power pass, then store its bins and detected signals."""
-    rtl_power = shutil.which("rtl_power")
+    """Run one pass, then store its bins and detected signals."""
+    program = find_tool(settings.engine) if settings.engine in ENGINES else None
     run_id = store.start_run(conn, "sweep", asdict(settings))
-    if rtl_power is None:
-        note = "rtl_power not found (brew install librtlsdr)"
+    if program is None:
+        note = (
+            missing_note(settings.engine)
+            if settings.engine in ENGINES
+            else f"unknown sweep engine {settings.engine!r}; choose from {ENGINES}"
+        )
         store.finish_run(conn, run_id, "failed", note)
         return SweepResult(run_id=run_id, status="failed", note=note)
 
     raw_dir.mkdir(parents=True, exist_ok=True)
     out_csv = raw_dir / f"sweep-{run_id}.csv"
     log_path = raw_dir / f"sweep-{run_id}.log"
-    cmd = build_command(rtl_power, settings, out_csv)
+    cmd = build_command(program, settings, out_csv)
     try:
         with log_path.open("w") as log:
             proc = subprocess.run(cmd, stdout=log, stderr=log, check=False)  # noqa: S603
@@ -200,10 +244,10 @@ def capture(
 
     bins = parse_csv(out_csv.read_text().splitlines()) if out_csv.exists() else []
     if proc.returncode != 0 or not bins:
-        tail = " | ".join(
-            log_path.read_text(errors="replace").strip().splitlines()[-5:]
+        tail = log_summary(log_path)
+        note = (
+            f"{settings.engine} exited {proc.returncode} with {len(bins)} bins: {tail}"
         )
-        note = f"rtl_power exited {proc.returncode} with {len(bins)} bins: {tail}"
         store.finish_run(conn, run_id, "failed", note)
         return SweepResult(run_id=run_id, status="failed", note=note)
 

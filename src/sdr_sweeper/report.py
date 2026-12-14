@@ -6,9 +6,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from sdr_sweeper import sigid
+
 if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Sequence
+
+    from sdr_sweeper.sigid import SigEntry
+
+CANDIDATE_CHARS = 60
 
 
 def _table(headers: Sequence[str], rows: Sequence[Sequence[object]]) -> list[str]:
@@ -63,7 +69,15 @@ def _devices(conn: sqlite3.Connection, top: int) -> list[str]:
     return out + _table(headers, [tuple(r) for r in rows])
 
 
-def _signals(conn: sqlite3.Connection, top: int) -> list[str]:
+def _guesses(peak_hz: int, width_hz: int, entries: Sequence[SigEntry]) -> str:
+    names = [m.entry.name for m in sigid.candidates(peak_hz, entries, width_hz, 3)]
+    text = "; ".join(names)
+    return text if len(text) <= CANDIDATE_CHARS else text[: CANDIDATE_CHARS - 1] + "…"
+
+
+def _signals(
+    conn: sqlite3.Connection, top: int, entries: Sequence[SigEntry]
+) -> list[str]:
     run = conn.execute(
         "SELECT id, started_at, params FROM runs WHERE kind = 'sweep' AND status = 'ok'"
         " ORDER BY id DESC LIMIT 1"
@@ -85,19 +99,26 @@ def _signals(conn: sqlite3.Connection, top: int) -> list[str]:
             f" ({run['started_at']}) =="
         ),
     ]
-    out += _table(
-        ["peak MHz", "width kHz", "dB", "above floor", "likely band (US, approximate)"],
-        [
-            (
-                _mhz(r["peak_hz"]),
-                f"{(r['high_hz'] - r['low_hz']) / 1e3:.0f}",
-                f"{r['peak_db']:.1f}",
-                f"{r['snr_db']:.1f}",
-                r["band"] or "?",
-            )
-            for r in rows
-        ],
-    )
+    headers = ["peak MHz", "width kHz", "dB", "above floor", "likely band (US)"]
+    table_rows = [
+        (
+            _mhz(r["peak_hz"]),
+            f"{(r['high_hz'] - r['low_hz']) / 1e3:.0f}",
+            f"{r['peak_db']:.1f}",
+            f"{r['snr_db']:.1f}",
+            r["band"] or "?",
+        )
+        for r in rows
+    ]
+    if entries:
+        headers.append("sigidwiki candidates")
+        table_rows = [
+            (*row, _guesses(r["peak_hz"], r["high_hz"] - r["low_hz"], entries))
+            for row, r in zip(table_rows, rows, strict=True)
+        ]
+    out += _table(headers, table_rows)
+    if not entries:
+        out.append("  (run `sdr-sweeper sigid-update` to add sigidwiki candidates)")
     by_band = conn.execute(
         "SELECT COALESCE(band, '? (unallocated in table)') AS band, COUNT(*) AS n"
         " FROM signals WHERE run_id = ? GROUP BY 1 ORDER BY n DESC",
@@ -108,6 +129,32 @@ def _signals(conn: sqlite3.Connection, top: int) -> list[str]:
     return out
 
 
-def render(conn: sqlite3.Connection, top: int = 25) -> str:
-    """Summarize captures, decoded devices and the latest sweep."""
-    return "\n".join(_runs(conn) + _devices(conn, top) + _signals(conn, top))
+def _observations(conn: sqlite3.Connection) -> list[str]:
+    rows = conn.execute(
+        "SELECT source, kind, COUNT(*) AS items, COUNT(DISTINCT key) AS distinct_keys,"
+        " MIN(ts) AS first, MAX(ts) AS last"
+        " FROM observations GROUP BY source, kind ORDER BY source, kind"
+    ).fetchall()
+    if not rows:
+        return []
+    out = ["", "== Observations saved from other tools =="]
+    headers = ["source", "kind", "items", "distinct", "first (UTC)", "last (UTC)"]
+    return out + _table(headers, [tuple(r) for r in rows])
+
+
+def render(
+    conn: sqlite3.Connection,
+    top: int = 25,
+    entries: Sequence[SigEntry] = (),
+) -> str:
+    """Summarize captures, decoded devices, observations and the latest sweep.
+
+    ``entries`` (from ``sigid.load``) adds candidate identifications per signal.
+    """
+    sections = (
+        _runs(conn)
+        + _devices(conn, top)
+        + _observations(conn)
+        + _signals(conn, top, entries)
+    )
+    return "\n".join(sections)

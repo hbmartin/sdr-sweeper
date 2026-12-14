@@ -10,13 +10,13 @@ time, reads its JSON output line by line and stores each decoded packet.
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING
 
 from sdr_sweeper import store
 from sdr_sweeper.models import IsmEvent
+from sdr_sweeper.tools import find_tool, log_summary, missing_note
 
 if TYPE_CHECKING:
     import sqlite3
@@ -109,15 +109,6 @@ def build_command(
     return cmd
 
 
-def _tail(path: Path, lines: int = 5) -> str:
-    try:
-        return " | ".join(
-            path.read_text(errors="replace").strip().splitlines()[-lines:]
-        )
-    except OSError:
-        return ""
-
-
 def capture(
     conn: sqlite3.Connection,
     settings: IsmSettings,
@@ -125,14 +116,11 @@ def capture(
     on_event: Callable[[IsmEvent], None] | None = None,
 ) -> IsmResult:
     """Run rtl_433 for ``settings.seconds`` and store every decoded packet."""
-    rtl_433 = shutil.which("rtl_433")
+    rtl_433 = find_tool("rtl_433")
     run_id = store.start_run(conn, "ism", asdict(settings))
     result = IsmResult(run_id=run_id, status="ok")
     if rtl_433 is None:
-        result.status, result.note = (
-            "failed",
-            "rtl_433 not found (brew install rtl_433)",
-        )
+        result.status, result.note = "failed", missing_note("rtl_433")
         store.finish_run(conn, run_id, result.status, result.note)
         return result
 
@@ -164,7 +152,7 @@ def capture(
 
     if result.status == "ok" and returncode != 0:
         result.status = "failed"
-        detail = _tail(rtl_log_path) or _tail(log_path)
+        detail = log_summary(rtl_log_path, log_path)
         result.note = f"rtl_433 exited {returncode}: {detail}"
     store.finish_run(conn, run_id, result.status, result.note)
     return result

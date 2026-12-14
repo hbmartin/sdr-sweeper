@@ -25,7 +25,7 @@ DEFAULT_DB = Path("data/sdr.db")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id          INTEGER PRIMARY KEY,
-    kind        TEXT NOT NULL,                    -- 'ism' | 'sweep'
+    kind        TEXT NOT NULL,                    -- 'ism' | 'sweep' | 'import'
     started_at  TEXT NOT NULL,                    -- ISO 8601 UTC
     ended_at    TEXT,
     params      TEXT NOT NULL,                    -- JSON of the capture settings
@@ -67,6 +67,18 @@ CREATE TABLE IF NOT EXISTS signals (
     band      TEXT
 );
 CREATE INDEX IF NOT EXISTS signals_run ON signals(run_id);
+
+-- Findings saved from other tools, e.g. AetherLink aircraft, ships or pagers.
+CREATE TABLE IF NOT EXISTS observations (
+    id      INTEGER PRIMARY KEY,
+    run_id  INTEGER NOT NULL REFERENCES runs(id),
+    ts      TEXT NOT NULL,
+    source  TEXT NOT NULL,                       -- e.g. 'aetherlink'
+    kind    TEXT NOT NULL,                       -- e.g. 'aircraft', 'vessel'
+    key     TEXT,                                -- stable identity: ICAO, MMSI...
+    data    TEXT NOT NULL                        -- the item as JSON
+);
+CREATE INDEX IF NOT EXISTS observations_key ON observations(kind, key);
 
 -- One row per physical device rtl_433 has heard, across all runs.
 CREATE VIEW IF NOT EXISTS devices AS
@@ -180,3 +192,25 @@ def add_signals(
         ),
     )
     conn.commit()
+
+
+def add_observations(
+    conn: sqlite3.Connection,
+    run_id: int,
+    source: str,
+    kind: str,
+    items: Iterable[tuple[str | None, dict[str, Any]]],
+) -> int:
+    """Store ``(key, data)`` items found by another tool; return how many."""
+    ts = utc_now()
+    rows = [
+        (run_id, ts, source, kind, key, json.dumps(data, sort_keys=True))
+        for key, data in items
+    ]
+    conn.executemany(
+        "INSERT INTO observations (run_id, ts, source, kind, key, data)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    conn.commit()
+    return len(rows)

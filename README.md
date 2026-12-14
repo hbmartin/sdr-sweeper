@@ -113,15 +113,51 @@ Spend an evening with Intercept (or rtl_433 alone) plus AetherLink to see how mu
 
 Everything lands in one SQLite file, `data/sdr.db` (git-ignored), so the history can be queried later by you or by Claude.
 
+**Install the radio programs** (macOS):
+
+```
+brew install librtlsdr rtl_433 soapysdr soapyrtlsdr
+pipx install --python python3.15 --system-site-packages soapy_power
+```
+
+soapy_power needs `--system-site-packages` so it can import Homebrew's SoapySDR bindings, which are built for Homebrew's Python only.
+
+**Capture and review:**
+
 ```
 uv run sdr-sweeper ism                          # 5 min of rtl_433 on 433.92 MHz
 uv run sdr-sweeper ism -f 315M -f 433.92M -f 915M --hop 60 -t 900   # hop US ISM bands
-uv run sdr-sweeper sweep                        # one rtl_power pass, 24 MHz-1.7 GHz
-uv run sdr-sweeper report                       # devices heard + strongest signals
+uv run sdr-sweeper sweep                        # one soapy_power pass, 24 MHz-1.7 GHz
+uv run sdr-sweeper sweep --engine rtl_power     # the same with rtl_power
+uv run sdr-sweeper sigid-update                 # download sigidwiki's signal list (once)
+uv run sdr-sweeper identify 433.92M             # likely band + sigidwiki candidates
+uv run sdr-sweeper report                       # devices, observations, strongest signals
 sqlite3 data/sdr.db "SELECT * FROM devices ORDER BY packets DESC"
 ```
 
 - `ism` stores every packet rtl_433 decodes (`ism_events`, rolled up in the `devices` view).
-- `sweep` stores every bin (`sweep_bins`), then marks runs of bins at least 8 dB above the local noise floor as `signals`, each tagged with its likely US allocation. The tag is a hint, not an identification.
-- Raw rtl_power CSVs and tool logs go to `data/raw/`.
+- `sweep` stores every bin (`sweep_bins`), then marks runs of bins at least 8 dB above the local noise floor as `signals`, each tagged with its likely US allocation.
+  - The default engine is soapy_power: Welch averaging, 25% crop of each hop's rolled-off edges, and constant detrend to cancel the DC spike at the center of every hop.
+  - `--engine rtl_power` remains available. Check its output for banding at hop edges (see the sweeper table above).
+- `identify` and `report` add candidates from the [Signal Identification Wiki](https://www.sigidwiki.com). Entries that list a nearby frequency rank first; entries whose range merely contains the signal follow, narrowest first. The wiki states no license, so its data is downloaded on request into `data/sigidwiki.json` and never committed.
+- Band tags and wiki candidates are hints, not identifications.
+- Raw CSVs and tool logs go to `raw/` next to the database.
 - Only one program can use the dongle at a time: stop AetherLink, SDR++ or GQRX before running these.
+
+## 5. Claude's view: the MCP server
+
+`sdr-sweeper mcp` serves the store to Claude over MCP (stdio). Register it for this project:
+
+```
+claude mcp add sdr-sweeper -s local -- uv run --directory "$PWD" sdr-sweeper --db "$PWD/data/sdr.db" mcp
+```
+
+| Tool | What it does |
+|---|---|
+| `schema`, `query` | Read the schema; run one read-only SQL statement (10 s limit) |
+| `report` | The same summary as `sdr-sweeper report` |
+| `capture_ism`, `capture_sweep` | Run a capture and store the results |
+| `record_observations` | Save findings from other tools, e.g. AetherLink aircraft keyed by `icao` |
+| `identify`, `update_sigidwiki` | Band + sigidwiki candidates; refresh the wiki cache |
+
+[AetherLink](https://github.com/N-Erickson/AetherLink-SDR-MCP) drives the radio live but keeps nothing. `record_observations` is how its aircraft, ships, pagers and ISM devices join the same history as everything else.
