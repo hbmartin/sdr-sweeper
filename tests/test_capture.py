@@ -191,11 +191,14 @@ def test_report_on_empty_store() -> None:
 def test_capture_fails_cleanly_without_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("shutil.which", lambda _name: None)
+    monkeypatch.setattr("sdr_sweeper.ism.find_tool", lambda _name: None)
+    monkeypatch.setattr("sdr_sweeper.sweep.find_tool", lambda _name: None)
     conn = store.connect(":memory:")
     ism_result = ism.capture(conn, ism.IsmSettings(seconds=1), tmp_path)
     sweep_result = sweep.capture(conn, sweep.SweepSettings(), tmp_path)
     assert ism_result.status == "failed"
     assert sweep_result.status == "failed"
+    assert sweep_result.note is not None
+    assert "soapy_power not found" in sweep_result.note
     statuses = [r[0] for r in conn.execute("SELECT status FROM runs ORDER BY id")]
     assert statuses == ["failed", "failed"]

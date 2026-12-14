@@ -1,6 +1,6 @@
 # Copyright 2026 Harold Martin
 # SPDX-License-Identifier: Apache-2.0
-"""Command line: ``sdr-sweeper ism | sweep | report``."""
+"""Command line: ``sdr-sweeper ism | sweep | report | identify | mcp ...``."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sdr_sweeper import ism, report, store, sweep
+from sdr_sweeper import bands, ism, report, sigid, store, sweep
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -67,11 +67,12 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         bin_hz=args.bin,
         gain=args.gain,
         interval_s=args.interval,
+        engine=args.engine,
     )
     detect = sweep.DetectSettings(threshold_db=args.threshold)
     print(
         f"Sweeping {settings.start_hz / 1e6:g}-{settings.stop_hz / 1e6:g} MHz"
-        f" in {settings.bin_hz / 1e3:g} kHz bins with rtl_power (one pass)..."
+        f" in {settings.bin_hz / 1e3:g} kHz bins with {settings.engine} (one pass)..."
     )
     with closing(store.connect(args.db)) as conn:
         result = sweep.capture(conn, settings, args.raw_dir, detect)
@@ -84,9 +85,56 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     return 0 if result.status == "ok" else 1
 
 
+def _sigid_cache(args: argparse.Namespace) -> Path:
+    return args.db.parent / "sigidwiki.json"
+
+
 def _cmd_report(args: argparse.Namespace) -> int:
     with closing(store.connect(args.db)) as conn:
-        print(report.render(conn, top=args.top))
+        print(report.render(conn, top=args.top, entries=sigid.load(_sigid_cache(args))))
+    return 0
+
+
+def _cmd_sigid_update(args: argparse.Namespace) -> int:
+    cache = _sigid_cache(args)
+    print(f"Downloading the Signal Identification Wiki's signal list to {cache}...")
+    count = sigid.update(cache)
+    print(f"Cached {count} signals. Source: https://www.sigidwiki.com")
+    return 0
+
+
+def _cmd_identify(args: argparse.Namespace) -> int:
+    entries = sigid.load(_sigid_cache(args))
+    band = bands.label(args.freq) or "not in the US band table"
+    print(f"{args.freq / 1e6:.4f} MHz: {band}")
+    if not entries:
+        print("  (run `sdr-sweeper sigid-update` to add sigidwiki candidates)")
+        return 0
+    every = sigid.candidates(args.freq, entries, args.width, limit=None)
+    found = every[: args.limit]
+    if not found:
+        print("  No sigidwiki entry covers this frequency.")
+    for match in found:
+        e = match.entry
+        how = (
+            f"{match.distance_hz / 1e3:.0f} kHz from a listed frequency"
+            if match.kind == "frequency"
+            else f"inside its {match.span_hz / 1e6:g} MHz range"
+        )
+        detail = ", ".join(x for x in (e.mode, e.modulation, e.location) if x)
+        print(f"  {e.name} ({how}){f' [{detail}]' if detail else ''}")
+        print(f"    {e.url}")
+    if len(every) > len(found):
+        print(f"  ...and {len(every) - len(found)} more (--limit to see them)")
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    from sdr_sweeper.mcp_server import build_server  # noqa: PLC0415 - heavy import
+
+    build_server(
+        args.db.resolve(), args.raw_dir.resolve(), _sigid_cache(args).resolve()
+    ).run()
     return 0
 
 
@@ -103,8 +151,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--raw-dir",
         type=Path,
-        default=default_db.parent / "raw",
-        help="where raw CSVs and tool logs go (default: next to the database)",
+        default=None,
+        help="where raw CSVs and tool logs go (default: 'raw' next to the database)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -126,9 +174,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=_cmd_ism)
 
-    p = sub.add_parser(
-        "sweep", help="one rtl_power pass over a range, then find signals"
-    )
+    p = sub.add_parser("sweep", help="one pass over a range, then find signals")
     p.add_argument("--start", type=parse_hz, default=24_000_000, help="default 24M")
     p.add_argument("--stop", type=parse_hz, default=1_700_000_000, help="default 1700M")
     p.add_argument(
@@ -144,17 +190,41 @@ def build_parser() -> argparse.ArgumentParser:
         default=8.0,
         help="dB above local floor to count as a signal",
     )
+    p.add_argument(
+        "--engine",
+        choices=sweep.ENGINES,
+        default="soapy_power",
+        help="sweep program (default soapy_power)",
+    )
     p.set_defaults(func=_cmd_sweep)
 
     p = sub.add_parser("report", help="summarize everything captured so far")
     p.add_argument("--top", type=int, default=25, help="rows per table")
     p.set_defaults(func=_cmd_report)
+
+    p = sub.add_parser(
+        "identify", help="likely band and sigidwiki candidates for a frequency"
+    )
+    p.add_argument("freq", type=parse_hz, help="e.g. 433.92M")
+    p.add_argument("--width", type=parse_hz, default=0, help="signal width, e.g. 200k")
+    p.add_argument("--limit", type=int, default=5, help="candidates to show")
+    p.set_defaults(func=_cmd_identify)
+
+    p = sub.add_parser(
+        "sigid-update", help="download the Signal Identification Wiki's signal list"
+    )
+    p.set_defaults(func=_cmd_sigid_update)
+
+    p = sub.add_parser("mcp", help="run the MCP server (stdio) for Claude")
+    p.set_defaults(func=_cmd_mcp)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``sdr-sweeper`` command."""
     args = build_parser().parse_args(argv)
+    if args.raw_dir is None:
+        args.raw_dir = args.db.parent / "raw"
     return args.func(args)
 
 
