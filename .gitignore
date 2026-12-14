@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Captured RF data (can be large; may reveal location)
+data/
