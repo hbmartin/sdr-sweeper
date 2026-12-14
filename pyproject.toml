@@ -1,0 +1,46 @@
+[project]
+name = "sdr-sweeper"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Harold Martin", email = "harold.martin@gmail.com" }
+]
+license = "Apache-2.0"
+license-files = ["LICENSE.txt"]
+requires-python = ">=3.14"
+keywords = ["sdr", "rtl", "radio"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/hbmartin/sdr-sweeper"
+
+[project.scripts]
+sdr-sweeper = "sdr_sweeper:main"
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "lizard>=1.26.1",
+    "pyrefly>=1.5.3",
+    "pyroma621>=6.2.0",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.7",
+    "ty>=1.4.0",
+]
+
+[tool.ruff]
+# Exclude a variety of commonly ignored directories.
+exclude = [".bzr", ".direnv", ".eggs", ".git", ".git-rewrite", ".hg", ".ipynb_checkpoints", ".mypy_cache", ".nox", ".pants.d", ".pyenv", ".pytest_cache", ".pytype", ".ruff_cache", ".svn", ".tox", ".venv", ".vscode", "__pypackages__", "_build", "buck-out", "build", "dist", "node_modules", "setup.py", "site-packages", "venv"]
+
+line-length = 88
+indent-width = 4
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = ["D105", "D107", "D203", "D212", "D213"]
