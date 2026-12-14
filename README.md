@@ -108,3 +108,20 @@ That's a fairly small layer to build on top of existing tools. There's no reason
 ## Suggested next step
 
 Spend an evening with Intercept (or rtl_433 alone) plus AetherLink to see how much they already cover. Then build only the missing layer here in sdr-sweeper: a scheduler that takes turns on the dongle, one SQLite or Parquet store, and tools I can query.
+
+## 4. The sdr-sweeper CLI
+
+Everything lands in one SQLite file, `data/sdr.db` (git-ignored), so the history can be queried later by you or by Claude.
+
+```
+uv run sdr-sweeper ism                          # 5 min of rtl_433 on 433.92 MHz
+uv run sdr-sweeper ism -f 315M -f 433.92M -f 915M --hop 60 -t 900   # hop US ISM bands
+uv run sdr-sweeper sweep                        # one rtl_power pass, 24 MHz-1.7 GHz
+uv run sdr-sweeper report                       # devices heard + strongest signals
+sqlite3 data/sdr.db "SELECT * FROM devices ORDER BY packets DESC"
+```
+
+- `ism` stores every packet rtl_433 decodes (`ism_events`, rolled up in the `devices` view).
+- `sweep` stores every bin (`sweep_bins`), then marks runs of bins at least 8 dB above the local noise floor as `signals`, each tagged with its likely US allocation. The tag is a hint, not an identification.
+- Raw rtl_power CSVs and tool logs go to `data/raw/`.
+- Only one program can use the dongle at a time: stop AetherLink, SDR++ or GQRX before running these.
