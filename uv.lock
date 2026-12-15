@@ -8,6 +8,15 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "ambientweather2sqlite"
+version = "1.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/23/4f/dcb1dcaaf47a38d4da6d3d2e4afaf70fde659d510807e6e6ab7ed34a5aef/ambientweather2sqlite-1.2.0.tar.gz", hash = "sha256:2e5935ad5860eeb390e7772dd0644daed2784870fd142f48be852ae107bfba7e", size = 60137, upload-time = "2026-07-16T20:46:49.127Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/de/44/21cf80f3806c4578c1d4451d28ee9d8dc53328f3c0da6fb823a38131b7b9/ambientweather2sqlite-1.2.0-py3-none-any.whl", hash = "sha256:c09976a554544851747ccdd10751cc7c8180be3fc9416736f01a8128d6340240", size = 74574, upload-time = "2026-07-16T20:46:48.178Z" },
+]
+
+[[package]]
 name = "annotated-types"
 version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
@@ -940,6 +949,11 @@ dependencies = [
     { name = "mcp" },
 ]
 
+[package.optional-dependencies]
+weather = [
+    { name = "ambientweather2sqlite" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "lizard" },
@@ -952,7 +966,11 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "mcp", specifier = ">=1.23,<2" }]
+requires-dist = [
+    { name = "ambientweather2sqlite", marker = "extra == 'weather'", specifier = "==1.2.0" },
+    { name = "mcp", specifier = ">=1.23,<2" },
+]
+provides-extras = ["weather"]
 
 [package.metadata.requires-dev]
 dev = [

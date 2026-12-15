@@ -147,6 +147,28 @@ sqlite3 data/sdr.db "SELECT * FROM devices ORDER BY packets DESC"
 - Recordings and tool logs go to `raw/` next to the database.
 - Only one program can use the dongle at a time: stop AetherLink, SDR++ or GQRX before running these.
 
+### Capture one weather observation
+
+With an RTL-SDR and `rtl_433` installed, listen for one complete packet from a
+915 MHz `Fineoffset-WH24` outdoor sensor and append it to a separate
+`ambientweather2sqlite` database.
+
+```sh
+uv run --extra weather sdr-sweeper weather --device-id 123 --weather-db data/aw2sqlite-rf.db
+```
+
+Replace `123` with the sensor ID shown by `uv run sdr-sweeper ism -f 915M`.
+The ID can change after a battery replacement. Each invocation writes one row
+and exits. Use `--seconds` to change the default 60-second wait. If no complete
+packet arrives, the command exits with an error and adds no row.
+
+Rows use the receiver's UTC timestamp and the logger's outdoor temperature,
+humidity, wind, and UV index columns. Wind speeds use the decoder's scaling.
+`solarrad` estimates solar irradiance from the decoded light level.
+`rain_counter_in` is the sensor's cumulative rain counter in inches, which can
+reset or roll over. Read the database with `aw2sqlite export` using an
+`aw2sqlite` configuration with its `database_path` set to the RF database.
+
 ### Survey activity and follow-up captures
 
 ```sh

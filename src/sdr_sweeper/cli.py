@@ -99,6 +99,26 @@ def _cmd_ism(args: argparse.Namespace) -> int:
     return 0 if result.status != "failed" else 1
 
 
+def _cmd_weather(args: argparse.Namespace) -> int:
+    try:
+        from sdr_sweeper import weather  # noqa: PLC0415 - optional weather extra
+    except ModuleNotFoundError as exc:
+        if exc.name != "ambientweather2sqlite":
+            raise
+        msg = "Install the weather extra with 'uv sync --extra weather'"
+        raise ValueError(msg) from exc
+
+    try:
+        timestamp = weather.capture(
+            args.weather_db, args.device_id, seconds=args.seconds
+        )
+    except KeyboardInterrupt:
+        print("Weather capture interrupted", file=sys.stderr)
+        return 130
+    print(f"Saved weather observation at {timestamp} UTC to {args.weather_db}")
+    return 0
+
+
 def _cmd_sweep(args: argparse.Namespace) -> int:
     settings = sweep.SweepSettings(
         start_hz=args.start,
@@ -305,6 +325,22 @@ def _add_capture_commands(
     )
     p.add_argument("--survey-run-id", type=_positive_int)
     p.set_defaults(func=_cmd_ism)
+
+    p = sub.add_parser("weather", help="save one 915 MHz weather observation")
+    p.add_argument("--device-id", type=int, required=True, help="WH24 sensor ID")
+    p.add_argument(
+        "--weather-db",
+        type=Path,
+        required=True,
+        help="AmbientWeather to SQLite output database",
+    )
+    p.add_argument(
+        "--seconds",
+        type=_positive_int,
+        default=60,
+        help="maximum time to wait for a complete packet (default: 60)",
+    )
+    p.set_defaults(func=_cmd_weather)
 
     p = sub.add_parser("sweep", help="one pass over a range, then find signals")
     p.add_argument("--start", type=parse_hz, default=24_000_000, help="default 24M")
