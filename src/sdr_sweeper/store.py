@@ -19,9 +19,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from sdr_sweeper.models import Bin, IsmEvent, Signal
+    from sdr_sweeper.models import Bin, IsmEvent, Signal, SweepWindow
 
 DEFAULT_DB = Path("data/sdr.db")
+MAX_IMPORT_RECORD_BYTES = (1 << 20) - 1024
 _SCHEMA_OBJECTS = {
     "runs",
     "ism_events",
@@ -30,17 +31,33 @@ _SCHEMA_OBJECTS = {
     "signals",
     "observations",
     "observations_key",
+    "sweep_windows",
+    "runs_import_key",
 }
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id          INTEGER PRIMARY KEY,
-    kind        TEXT NOT NULL,                    -- 'ism' | 'sweep' | 'import'
+    kind        TEXT NOT NULL,                    -- ism|sweep|survey|iq|adsb|import
     started_at  TEXT NOT NULL,                    -- ISO 8601 UTC
     ended_at    TEXT,
     params      TEXT NOT NULL,                    -- JSON of the capture settings
     status      TEXT NOT NULL DEFAULT 'running',  -- running|ok|failed|interrupted
     note        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sweep_windows (
+    id          INTEGER PRIMARY KEY,
+    run_id      INTEGER NOT NULL REFERENCES runs(id),
+    ordinal     INTEGER NOT NULL,
+    started_at  TEXT NOT NULL,
+    ended_at    TEXT NOT NULL,
+    bin_hz      REAL NOT NULL,
+    hop_count   INTEGER NOT NULL,
+    bin_count   INTEGER NOT NULL,
+    coverage    TEXT NOT NULL,
+    complete    INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (run_id, ordinal)
 );
 
 CREATE TABLE IF NOT EXISTS ism_events (
@@ -138,19 +155,55 @@ def connect(path: Path | str = DEFAULT_DB) -> sqlite3.Connection:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA)
+        _migrate(conn)
     except BaseException:
         conn.close()
         raise
     return conn
 
 
-def start_run(
-    conn: sqlite3.Connection, kind: str, params: dict[str, Any], *, commit: bool = True
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add window and parent links without rewriting legacy captures."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name = 'runs_import_key'"
+    ).fetchone():
+        return
+    columns = (
+        ("runs", "parent_id", "INTEGER REFERENCES runs(id)"),
+        ("runs", "import_key", "TEXT"),
+        ("sweep_bins", "window_id", "INTEGER REFERENCES sweep_windows(id)"),
+        ("signals", "window_id", "INTEGER REFERENCES sweep_windows(id)"),
+    )
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for table, name, definition in columns:
+            names = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if name not in names:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        conn.execute("CREATE INDEX IF NOT EXISTS runs_parent ON runs(parent_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS signals_window ON signals(window_id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS sweep_bins_window ON sweep_bins(window_id)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS runs_import_key ON runs(import_key)"
+        )
+
+
+def start_run(  # noqa: PLR0913 - public run fields
+    conn: sqlite3.Connection,
+    kind: str,
+    params: dict[str, Any],
+    *,
+    parent_id: int | None = None,
+    import_key: str | None = None,
+    commit: bool = True,
 ) -> int:
     """Record the start of a capture and return its run id."""
     cur = conn.execute(
-        "INSERT INTO runs (kind, started_at, params) VALUES (?, ?, ?)",
-        (kind, utc_now(), json.dumps(params, sort_keys=True)),
+        "INSERT INTO runs (kind, started_at, params, parent_id, import_key)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (kind, utc_now(), json.dumps(params, sort_keys=True), parent_id, import_key),
     )
     if commit:
         conn.commit()
@@ -158,6 +211,15 @@ def start_run(
         msg = "SQLite did not return a row id for the new run"
         raise RuntimeError(msg)
     return cur.lastrowid
+
+
+def update_run_params(
+    conn: sqlite3.Connection, run_id: int, params: dict[str, Any]
+) -> None:
+    """Update capture metadata within the caller's transaction."""
+    conn.execute(
+        "UPDATE runs SET params = ? WHERE id = ?", (json.dumps(params), run_id)
+    )
 
 
 def finish_run(
@@ -199,12 +261,18 @@ def add_ism_event(conn: sqlite3.Connection, run_id: int, event: IsmEvent) -> Non
 
 
 def add_bins(
-    conn: sqlite3.Connection, run_id: int, bins: Iterable[Bin], *, commit: bool = True
+    conn: sqlite3.Connection,
+    run_id: int,
+    bins: Iterable[Bin],
+    *,
+    window_id: int | None = None,
+    commit: bool = True,
 ) -> None:
     """Store the bins of one sweep."""
     conn.executemany(
-        "INSERT INTO sweep_bins (run_id, ts, freq_hz, power_db) VALUES (?, ?, ?, ?)",
-        ((run_id, b.ts, b.freq_hz, b.power_db) for b in bins),
+        "INSERT INTO sweep_bins (run_id, ts, freq_hz, power_db, window_id)"
+        " VALUES (?, ?, ?, ?, ?)",
+        ((run_id, b.ts, b.freq_hz, b.power_db, window_id) for b in bins),
     )
     if commit:
         conn.commit()
@@ -215,13 +283,15 @@ def add_signals(
     run_id: int,
     signals: Iterable[Signal],
     *,
+    window_id: int | None = None,
     commit: bool = True,
 ) -> None:
     """Store the signals detected in one sweep."""
     conn.executemany(
         "INSERT INTO signals"
-        " (run_id, low_hz, high_hz, peak_hz, peak_db, floor_db, snr_db, band)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        " (run_id, low_hz, high_hz, peak_hz, peak_db, floor_db, snr_db, band,"
+        " window_id)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             (
                 run_id,
@@ -232,12 +302,45 @@ def add_signals(
                 round(s.floor_db, 2),
                 round(s.snr_db, 2),
                 s.band,
+                window_id,
             )
             for s in signals
         ),
     )
     if commit:
         conn.commit()
+
+
+def add_window(
+    conn: sqlite3.Connection,
+    run_id: int,
+    ordinal: int,
+    window: SweepWindow,
+    signals: Iterable[Signal],
+) -> None:
+    """Store a window and its measurements inside the caller's transaction."""
+    cursor = conn.execute(
+        "INSERT INTO sweep_windows"
+        " (run_id, ordinal, started_at, ended_at, bin_hz, hop_count, bin_count,"
+        " coverage)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            run_id,
+            ordinal,
+            window.started_at,
+            window.ended_at,
+            window.bin_hz,
+            window.hop_count,
+            len(window.bins),
+            json.dumps(window.coverage),
+        ),
+    )
+    window_id = cursor.lastrowid
+    if window_id is None:  # pragma: no cover - SQLite assigns the row id
+        msg = "SQLite did not return a sweep window id"
+        raise RuntimeError(msg)
+    add_bins(conn, run_id, window.bins, window_id=window_id, commit=False)
+    add_signals(conn, run_id, signals, window_id=window_id, commit=False)
 
 
 def add_observations(  # noqa: PLR0913 - the row fields and transaction option
@@ -263,3 +366,56 @@ def add_observations(  # noqa: PLR0913 - the row fields and transaction option
     if commit:
         conn.commit()
     return len(rows)
+
+
+def require_run(conn: sqlite3.Connection, run_id: int, *kinds: str) -> None:
+    """Check that a requested parent exists and has the expected role."""
+    row = conn.execute("SELECT kind FROM runs WHERE id = ?", (run_id,)).fetchone()
+    if row is None or (kinds and row["kind"] not in kinds):
+        msg = f"no {' or '.join(kinds) or 'capture'} run with id {run_id}"
+        raise ValueError(msg)
+
+
+def record_observations(  # noqa: PLR0913 - public observation fields
+    conn: sqlite3.Connection,
+    source: str,
+    kind: str,
+    items: list[dict[str, Any]],
+    *,
+    key_field: str | None = None,
+    note: str | None = None,
+    capture_run_id: int | None = None,
+) -> dict[str, int]:
+    """Import a batch as a new run, optionally linked to its original capture."""
+    if capture_run_id is not None:
+        require_run(conn, capture_run_id)
+    params = {"source": source, "kind": kind, "items": len(items), "key": key_field}
+    keyed = (
+        (
+            str(item[key_field])
+            if key_field and item.get(key_field) is not None
+            else None,
+            item,
+        )
+        for item in items
+    )
+    previous_limit = conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_IMPORT_RECORD_BYTES)
+    try:
+        with conn:
+            run_id = start_run(
+                conn, "import", params, parent_id=capture_run_id, commit=False
+            )
+            saved = add_observations(conn, run_id, source, kind, keyed, commit=False)
+            finish_run(conn, run_id, "ok", note, commit=False)
+    except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_TOOBIG:
+            raise
+        limit = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+        msg = (
+            f"An encoded import record exceeds the {limit}-byte SQLite limit."
+            " Shorten the observation, its metadata, or the run note."
+        )
+        raise ValueError(msg) from exc
+    finally:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous_limit)
+    return {"run_id": run_id, "saved": saved}

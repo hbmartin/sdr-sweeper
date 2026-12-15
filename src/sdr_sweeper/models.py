@@ -31,6 +31,18 @@ class Bin:
 
 
 @dataclass(frozen=True, slots=True)
+class SweepWindow:
+    """One set of tuning hops and the frequency intervals it actually sampled."""
+
+    started_at: str
+    ended_at: str
+    bin_hz: float
+    hop_count: int
+    coverage: tuple[tuple[int, int], ...]
+    bins: tuple[Bin, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Signal:
     """A run of adjacent bins that stand above the local noise floor."""
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Lock
@@ -29,6 +30,8 @@ EXTRA_DIRS = (
 INSTALL_HINTS = {
     "rtl_433": "brew install rtl_433",
     "rtl_power": "brew install librtlsdr",
+    "rtl_sdr": "brew install librtlsdr",
+    "rtl_adsb": "brew install librtlsdr",
     "soapy_power": (
         "brew install soapysdr soapyrtlsdr && pipx install --python python3.15"
         " --system-site-packages soapy_power"
@@ -58,6 +61,21 @@ class CaptureCancelledError(Exception):
     """A capture was cancelled by its caller."""
 
 
+def _lock_receiver(fd: int) -> None:
+    try:
+        if os.name == "nt":  # pragma: no cover - Windows only
+            import msvcrt  # noqa: PLC0415 - platform-specific module
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl  # noqa: PLC0415 - platform-specific module
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        msg = "the receiver is busy with another sdr-sweeper capture"
+        raise OSError(msg) from exc
+
+
 class CaptureProcess:
     """Own one radio child and allow cancellation from another thread."""
 
@@ -65,6 +83,26 @@ class CaptureProcess:
         self._cancelled = Event()
         self._lock = Lock()
         self._child: subprocess.Popen[str] | None = None
+        self._receiver_held = False
+
+    @contextmanager
+    def receiver(self) -> Generator[None]:
+        """Reserve the dongle across CLI and MCP processes on this account."""
+        self.check_cancelled()
+        if self._receiver_held:
+            yield
+            return
+        uid = os.getuid() if hasattr(os, "getuid") else "local"
+        path = Path(tempfile.gettempdir()) / f"sdr-sweeper-{uid}.lock"
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            _lock_receiver(fd)
+            self._receiver_held = True
+            yield
+        finally:
+            self._receiver_held = False
+            os.close(fd)
 
     def check_cancelled(self) -> None:
         """Stop capture work when cancellation has been requested."""
@@ -94,19 +132,20 @@ class CaptureProcess:
         self, command: list[str], *, stdout: int | TextIO, stderr: TextIO
     ) -> Generator[subprocess.Popen[str]]:
         """Start the radio command and ensure the child is reaped on exit."""
-        with self._lock:
-            self.check_cancelled()
-            child = subprocess.Popen(  # noqa: S603 - fixed executable and argv
-                command, stdout=stdout, stderr=stderr, text=True, bufsize=1
-            )
-            self._child = child
-        with child:
-            try:
-                yield child
-            finally:
-                with self._lock:
-                    self._stop(child)
-                    self._child = None
+        with self.receiver():
+            with self._lock:
+                self.check_cancelled()
+                child = subprocess.Popen(  # noqa: S603 - fixed executable and argv
+                    command, stdout=stdout, stderr=stderr, text=True, bufsize=1
+                )
+                self._child = child
+            with child:
+                try:
+                    yield child
+                finally:
+                    with self._lock:
+                        self._stop(child)
+                        self._child = None
 
 
 ERROR_MARKERS = ("error", "not found", "no supported", "failed", "busy")

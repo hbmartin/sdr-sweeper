@@ -5,15 +5,28 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import re
+import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sdr_sweeper import bands, ism, report, sigid, store, sweep
+from sdr_sweeper import (
+    bands,
+    followup,
+    ism,
+    report,
+    sigid,
+    store,
+    survey,
+    survey_report,
+    sweep,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -43,6 +56,15 @@ def _positive_int(text: str) -> int:
     return value
 
 
+def _range(text: str) -> tuple[int, int, int]:
+    range_fields = 3
+    parts = text.split(":")
+    if len(parts) != range_fields:
+        msg = "expected START:STOP:BIN, e.g. 902M:941M:2500"
+        raise argparse.ArgumentTypeError(msg)
+    return parse_hz(parts[0]), parse_hz(parts[1]), parse_hz(parts[2])
+
+
 def _print_event(event: IsmEvent) -> None:
     where = f"{event.freq_mhz:.3f} MHz" if event.freq_mhz else ""
     rssi = f"{event.rssi:.1f} dB" if event.rssi is not None else ""
@@ -61,7 +83,13 @@ def _cmd_ism(args: argparse.Namespace) -> int:
         f"Listening on {mhz} MHz for {settings.seconds}s with rtl_433 (Ctrl-C stops)..."
     )
     with closing(store.connect(args.db)) as conn:
-        result = ism.capture(conn, settings, args.raw_dir, on_event=_print_event)
+        result = ism.capture(
+            conn,
+            settings,
+            args.raw_dir,
+            on_event=_print_event,
+            parent_id=args.survey_run_id,
+        )
     print(
         f"Run {result.run_id}: {result.status}, {result.events} packets"
         f" from {len(result.devices)} devices."
@@ -107,7 +135,109 @@ def _sigid_cache(args: argparse.Namespace) -> Path:
 
 def _cmd_report(args: argparse.Namespace) -> int:
     with closing(store.connect(args.db)) as conn:
-        print(report.render(conn, top=args.top, entries=sigid.load(_sigid_cache(args))))
+        if args.run_id is None and args.format == "text" and not args.all_signals:
+            print(
+                report.render(
+                    conn, top=args.top, entries=sigid.load(_sigid_cache(args))
+                )
+            )
+            return 0
+        selected = (
+            survey_report.latest_run(conn) if args.run_id is None else args.run_id
+        )
+        data = survey_report.build(
+            conn,
+            selected,
+            None if args.all_signals else args.top,
+        )
+        print(
+            json.dumps(data, indent=2)
+            if args.format == "json"
+            else report.render_capture(data)
+        )
+    return 0
+
+
+def _cmd_import_sweep(args: argparse.Namespace) -> int:
+    with closing(store.connect(args.db)) as conn:
+        result = survey.import_sweep(
+            conn,
+            args.path,
+            args.raw_dir,
+            engine=args.engine,
+            timezone=args.timezone,
+            threshold_db=args.threshold,
+        )
+    print(json.dumps(result))
+    return 0
+
+
+def _cmd_survey(args: argparse.Namespace) -> int:
+    common = sweep.SweepSettings(
+        engine=args.engine,
+        gain=args.gain,
+        interval_s=args.interval,
+    )
+    ranges = [
+        replace(common, start_hz=lo, stop_hz=hi, bin_hz=width)
+        for lo, hi, width in args.range
+    ]
+    with closing(store.connect(args.db)) as conn:
+        result = survey.capture(
+            conn,
+            ranges,
+            args.raw_dir,
+            passes=args.passes,
+            verify=args.verify,
+            threshold_db=args.threshold,
+        )
+    print(json.dumps(result))
+    return 0 if result["status"] == "ok" else 1
+
+
+def _cmd_capture_iq(args: argparse.Namespace) -> int:
+    with closing(store.connect(args.db)) as conn:
+        result = followup.capture_iq(
+            conn,
+            args.raw_dir,
+            followup.IQSettings(
+                args.frequency, args.seconds, args.sample_rate, args.gain
+            ),
+            parent_id=args.survey_run_id,
+        )
+    print(json.dumps(result))
+    return 0 if result["status"] == "ok" else 1
+
+
+def _cmd_capture_adsb(args: argparse.Namespace) -> int:
+    with closing(store.connect(args.db)) as conn:
+        result = followup.capture_adsb(
+            conn,
+            args.raw_dir,
+            seconds=args.seconds,
+            gain_db=args.gain,
+            parent_id=args.survey_run_id,
+        )
+    print(json.dumps(result))
+    return 0 if result["status"] == "ok" else 1
+
+
+def _cmd_record_observations(args: argparse.Namespace) -> int:
+    items = json.loads(args.path.read_text(encoding="utf-8"))
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        msg = "observations must be a JSON array of objects"
+        raise ValueError(msg)
+    with closing(store.connect(args.db)) as conn:
+        result = store.record_observations(
+            conn,
+            args.source,
+            args.kind,
+            items,
+            key_field=args.key_field,
+            note=args.note,
+            capture_run_id=args.capture_run_id,
+        )
+    print(json.dumps(result))
     return 0
 
 
@@ -154,24 +284,9 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the argument parser for all subcommands."""
-    default_db = Path(os.environ.get("SDR_SWEEPER_DB") or store.DEFAULT_DB)
-    parser = argparse.ArgumentParser(
-        prog="sdr-sweeper",
-        description="Capture what an RTL-SDR can hear and keep it in one SQLite file.",
-    )
-    parser.add_argument(
-        "--db", type=Path, default=default_db, help=f"default: {default_db}"
-    )
-    parser.add_argument(
-        "--raw-dir",
-        type=Path,
-        default=None,
-        help="where raw CSVs and tool logs go (default: 'raw' next to the database)",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-
+def _add_capture_commands(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
     p = sub.add_parser("ism", help="decode ISM-band devices with rtl_433")
     p.add_argument(
         "-f",
@@ -188,6 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "-g", "--gain", type=float, default=None, help="tuner gain dB (default auto)"
     )
+    p.add_argument("--survey-run-id", type=_positive_int)
     p.set_defaults(func=_cmd_ism)
 
     p = sub.add_parser("sweep", help="one pass over a range, then find signals")
@@ -214,8 +330,85 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=_cmd_sweep)
 
+    p = sub.add_parser("import-sweep", help="replay measurement windows from a CSV")
+    p.add_argument("path", type=Path)
+    p.add_argument("--engine", choices=sweep.ENGINES, default="rtl_power")
+    p.add_argument(
+        "--timezone", help="IANA zone for naive rtl_power timestamps (default local)"
+    )
+    p.add_argument("--threshold", type=float, default=8.0)
+    p.set_defaults(func=_cmd_import_sweep)
+
+    p = sub.add_parser("survey", help="repeat sweeps over a set of ranges")
+    p.add_argument("--range", type=_range, action="append", required=True)
+    p.add_argument("--passes", type=_positive_int, default=2)
+    p.add_argument(
+        "--verify", action="store_true", help="add a shifted pass at lower gain"
+    )
+    p.add_argument("--engine", choices=sweep.ENGINES, default="soapy_power")
+    p.add_argument("-g", "--gain", type=float, default=30.0)
+    p.add_argument("-i", "--interval", type=_positive_int, default=10)
+    p.add_argument("--threshold", type=float, default=8.0)
+    p.set_defaults(func=_cmd_survey)
+
+    p = sub.add_parser("capture-iq", help="record fixed-frequency complex samples")
+    p.add_argument("--frequency", type=parse_hz, required=True)
+    p.add_argument("--sample-rate", type=parse_hz, default=2_400_000)
+    p.add_argument("--seconds", type=_positive_int, default=10)
+    p.add_argument("-g", "--gain", type=float)
+    p.add_argument("--survey-run-id", type=_positive_int)
+    p.set_defaults(func=_cmd_capture_iq)
+
+    p = sub.add_parser("capture-adsb", help="count verified 1090 MHz ADS-B frames")
+    p.add_argument("--seconds", type=_positive_int, default=45)
+    p.add_argument("-g", "--gain", type=float)
+    p.add_argument("--survey-run-id", type=_positive_int)
+    p.set_defaults(func=_cmd_capture_adsb)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser for all subcommands."""
+    default_db = Path(os.environ.get("SDR_SWEEPER_DB") or store.DEFAULT_DB)
+    parser = argparse.ArgumentParser(
+        prog="sdr-sweeper",
+        description="Capture what an RTL-SDR can hear and keep it in one SQLite file.",
+    )
+    parser.add_argument(
+        "--db", type=Path, default=default_db, help=f"default: {default_db}"
+    )
+    parser.add_argument(
+        "--raw-dir",
+        type=Path,
+        default=None,
+        help="where recordings and tool logs go (default: 'raw' next to the database)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    _add_capture_commands(sub)
+
+    p = sub.add_parser(
+        "record-observations", help="import decoder findings from a JSON array"
+    )
+    p.add_argument("path", type=Path)
+    p.add_argument("--source", required=True)
+    p.add_argument("--kind", required=True)
+    p.add_argument("--key-field")
+    p.add_argument("--note")
+    p.add_argument("--capture-run-id", type=_positive_int)
+    p.set_defaults(func=_cmd_record_observations)
+
     p = sub.add_parser("report", help="summarize everything captured so far")
     p.add_argument("--top", type=int, default=25, help="rows per table")
+    p.add_argument(
+        "--run-id",
+        type=_positive_int,
+        help="show window activity for this capture or survey",
+    )
+    p.add_argument(
+        "--all-signals",
+        action="store_true",
+        help="include every signal in the selected run",
+    )
+    p.add_argument("--format", choices=("text", "json"), default="text")
     p.set_defaults(func=_cmd_report)
 
     p = sub.add_parser(
@@ -244,7 +437,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.raw_dir = args.db.parent / "raw"
     try:
         return args.func(args)
-    except sweep.SweepSettingsError as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))
 
 

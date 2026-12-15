@@ -10,18 +10,29 @@ AetherLink (aircraft, ships, pagers, ISM devices) can be saved with
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import time
 from base64 import b64encode
 from contextlib import asynccontextmanager, closing
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
-from sdr_sweeper import bands, ism, report, sigid, store, sweep
+from sdr_sweeper import (
+    bands,
+    followup,
+    ism,
+    report,
+    sigid,
+    store,
+    survey,
+    survey_report,
+    sweep,
+)
 from sdr_sweeper.tools import CaptureProcess
 
 if TYPE_CHECKING:
@@ -32,8 +43,6 @@ MAX_ROWS = 1000
 QUERY_SECONDS = 10.0
 # SQLite applies this length limit to values and encoded records.
 MAX_VALUE_BYTES = 1 << 20
-# Leave room for overhead when a query materializes an imported record.
-MAX_IMPORT_RECORD_BYTES = MAX_VALUE_BYTES - 1024
 QUERY_MAX_COLUMNS = 100
 # Variadic functions (concat, json_array, jsonb_array, ...) build their whole
 # result before the length check, so cap arguments to bound that buffer.
@@ -48,6 +57,7 @@ QUERY_TABLES = frozenset(
         "ism_events",
         "devices",
         "sweep_bins",
+        "sweep_windows",
         "signals",
         "observations",
         "sqlite_master",
@@ -81,9 +91,9 @@ INSTRUCTIONS = """\
 sdr-sweeper keeps a long-term SQLite history of what this RTL-SDR has heard.
 
 - schema / query: read-only SELECTs over runs, ism_events, devices (view),
-  sweep_bins, signals and observations. Times are ISO 8601 UTC.
-- report: text summary of everything so far.
-- capture_ism / capture_sweep: run rtl_433 or a wideband sweep and store the
+  sweep_windows, sweep_bins, signals and observations. Times are ISO 8601 UTC.
+- report: summary of everything so far, or window counts and findings for a run ID.
+- capture_ism / capture_sweep / capture_survey / capture_iq / capture_adsb: store the
   results. Only one program can use the dongle: stop AetherLink decoders and
   call aetherlink sdr_disconnect first, or the capture fails with the device busy.
 - record_observations: save findings from AetherLink (or anything else) so they
@@ -92,6 +102,14 @@ sdr-sweeper keeps a long-term SQLite history of what this RTL-SDR has heard.
   Identification Wiki (run update_sigidwiki once to download its data).
 Band labels and wiki candidates are hints, not identifications.
 """
+
+
+class SurveyRange(TypedDict):
+    """A survey span in MHz and requested spacing in kHz."""
+
+    start_mhz: float
+    stop_mhz: float
+    bin_khz: float
 
 
 def query_authorizer(
@@ -236,35 +254,22 @@ def save_observations(  # noqa: PLR0913 - mirrors the MCP tool's arguments
     *,
     key_field: str | None = None,
     note: str | None = None,
+    capture_run_id: int | None = None,
 ) -> dict[str, Any]:
     """Store items found by another tool as one 'import' run."""
-
-    def key_of(item: dict[str, Any]) -> str | None:
-        if key_field is None or item.get(key_field) is None:
-            return None
-        return str(item[key_field])
-
-    params = {"source": source, "kind": kind, "items": len(items), "key": key_field}
-    keyed = ((key_of(item), item) for item in items)
     with closing(store.connect(db)) as conn:
-        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_IMPORT_RECORD_BYTES)
         try:
-            with conn:
-                run_id = store.start_run(conn, "import", params, commit=False)
-                saved = store.add_observations(
-                    conn, run_id, source, kind, keyed, commit=False
-                )
-                store.finish_run(conn, run_id, "ok", note, commit=False)
-        except sqlite3.Error as exc:
-            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_TOOBIG:
-                raise
-            limit = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
-            msg = (
-                f"An encoded import record exceeds the {limit}-byte SQLite limit."
-                " Shorten the observation, its metadata, or the run note."
+            return store.record_observations(
+                conn,
+                source,
+                kind,
+                items,
+                key_field=key_field,
+                note=note,
+                capture_run_id=capture_run_id,
             )
-            raise ToolError(msg) from exc
-    return {"run_id": run_id, "saved": saved}
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
 
 
 def identify_frequency(
@@ -300,6 +305,7 @@ def run_ism(  # noqa: PLR0913 - mirrors the MCP tool's arguments
     hop_seconds: int,
     gain_db: float | None,
     control: CaptureProcess,
+    survey_run_id: int | None = None,
 ) -> dict[str, Any]:
     """Blocking rtl_433 capture, for a worker thread."""
     settings = ism.IsmSettings(
@@ -309,7 +315,9 @@ def run_ism(  # noqa: PLR0913 - mirrors the MCP tool's arguments
         gain=gain_db,
     )
     with closing(store.connect(db)) as conn:
-        result = ism.capture(conn, settings, raw_dir, control=control)
+        result = ism.capture(
+            conn, settings, raw_dir, control=control, parent_id=survey_run_id
+        )
     return {
         "run_id": result.run_id,
         "status": result.status,
@@ -403,6 +411,15 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
     server = FastMCP("sdr-sweeper", instructions=INSTRUCTIONS, lifespan=lifespan)
     receiver = anyio.Lock()
 
+    async def use_receiver(
+        work: Callable[[sqlite3.Connection, CaptureProcess], dict[str, Any]],
+    ) -> dict[str, Any]:
+        def capture(control: CaptureProcess) -> dict[str, Any]:
+            with closing(store.connect(db)) as conn:
+                return work(conn, control)
+
+        return await _run_capture(receiver, capture)
+
     @server.tool()
     async def schema() -> str:
         """Return the SQL schema of the store (tables, indexes and views)."""
@@ -422,11 +439,29 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
         return await anyio.to_thread.run_sync(read_only_query, db, sql, max_rows)
 
     @server.tool(name="report")
-    async def report_tool(top: int = 25) -> str:
-        """Summarize captures, decoded devices, observations and the latest sweep."""
+    async def report_tool(
+        top: int = 25,
+        *,
+        run_id: int | None = None,
+        all_signals: bool = False,
+        format: Literal["text", "json"] = "text",  # noqa: A002 - matches the CLI option
+    ) -> str:
+        """Summarize the store, or show window activity and findings for a run."""
 
         def render() -> str:
             with closing(store.connect_read_only(db)) as conn:
+                if run_id is not None or all_signals or format == "json":
+                    selected = (
+                        survey_report.latest_run(conn) if run_id is None else run_id
+                    )
+                    data = survey_report.build(
+                        conn, selected, None if all_signals else top
+                    )
+                    return (
+                        json.dumps(data)
+                        if format == "json"
+                        else report.render_capture(data)
+                    )
                 return report.render(
                     conn,
                     top,
@@ -437,12 +472,14 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
         return await anyio.to_thread.run_sync(render)
 
     @server.tool()
-    async def record_observations(
+    async def record_observations(  # noqa: PLR0913 - public observation fields
         source: str,
         kind: str,
         items: list[dict[str, Any]],
+        *,
         key_field: str | None = None,
         note: str | None = None,
+        capture_run_id: int | None = None,
     ) -> dict[str, Any]:
         """Save findings from another tool (e.g. AetherLink) into the store.
 
@@ -451,13 +488,20 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
         items: the findings, one JSON object each, stored as given.
         key_field: the field that identifies the same thing over time,
             e.g. "icao" for aircraft or "mmsi" for ships.
+        capture_run_id: associate these findings with their original capture.
 
         Each encoded observation or run record must fit in 1,047,552 bytes,
         including metadata and any run note. An oversized record rejects the batch.
         """
         return await anyio.to_thread.run_sync(
             lambda: save_observations(
-                db, source, kind, items, key_field=key_field, note=note
+                db,
+                source,
+                kind,
+                items,
+                key_field=key_field,
+                note=note,
+                capture_run_id=capture_run_id,
             )
         )
 
@@ -484,12 +528,14 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
         seconds: int = 120,
         hop_seconds: int = 60,
         gain_db: float | None = None,
+        survey_run_id: int | None = None,
     ) -> dict[str, Any]:
         """Listen with rtl_433 and store every decoded packet.
 
         freqs_mhz: one or more frequencies; several means hopping
             (US devices: 315, 345, 433.92, 915). Default 433.92.
         seconds: how long to listen, at most 900.
+        survey_run_id: optionally link the capture and packets to a survey or sweep.
         """
         freqs = freqs_mhz or [433.92]
         return await _run_capture(
@@ -502,6 +548,7 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
                 hop_seconds=hop_seconds,
                 gain_db=gain_db,
                 control=control,
+                survey_run_id=survey_run_id,
             ),
         )
 
@@ -533,6 +580,81 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
         return await _run_capture(
             receiver,
             lambda control: run_sweep(db, raw_dir, settings, threshold_db, control),
+        )
+
+    @server.tool()
+    async def capture_survey(  # noqa: PLR0913 - explicit survey settings
+        ranges: list[SurveyRange],
+        *,
+        passes: int = 2,
+        verify: bool = False,
+        engine: Literal["soapy_power", "rtl_power"] = "soapy_power",
+        gain_db: float = 30.0,
+        seconds: int = 10,
+        threshold_db: float = 8.0,
+    ) -> dict[str, Any]:
+        """Sweep each range repeatedly and optionally add a lower-gain, shifted pass."""
+        settings = [
+            sweep.SweepSettings(
+                start_hz=round(item["start_mhz"] * 1e6),
+                stop_hz=round(item["stop_mhz"] * 1e6),
+                bin_hz=round(item["bin_khz"] * 1e3),
+                gain=gain_db,
+                interval_s=seconds,
+                engine=engine,
+            )
+            for item in ranges
+        ]
+        return await use_receiver(
+            lambda conn, control: survey.capture(
+                conn,
+                settings,
+                raw_dir,
+                passes=passes,
+                verify=verify,
+                threshold_db=threshold_db,
+                control=control,
+            )
+        )
+
+    @server.tool()
+    async def capture_iq(
+        frequency_mhz: float,
+        seconds: int = 10,
+        sample_rate: int = 2_400_000,
+        gain_db: float | None = None,
+        survey_run_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Record unsigned interleaved I/Q with rtl_sdr and return the artifact."""
+        settings = followup.IQSettings(
+            round(frequency_mhz * 1e6), seconds, sample_rate, gain_db
+        )
+        return await use_receiver(
+            lambda conn, control: followup.capture_iq(
+                conn,
+                raw_dir,
+                settings,
+                parent_id=survey_run_id,
+                control=control,
+            )
+        )
+
+    @server.tool()
+    async def capture_adsb(
+        seconds: int = 45,
+        gain_db: float | None = None,
+        survey_run_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Listen at 1090 MHz with rtl_adsb and count checksum-valid DF17/18 frames."""
+        return await use_receiver(
+            lambda conn, control: followup.capture_adsb(
+                conn,
+                raw_dir,
+                seconds=seconds,
+                gain_db=gain_db,
+                parent_id=survey_run_id,
+                control=control,
+            )
         )
 
     return server

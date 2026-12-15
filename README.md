@@ -144,8 +144,33 @@ sqlite3 data/sdr.db "SELECT * FROM devices ORDER BY packets DESC"
   - Some wiki entries list only band edges, such as 2400 and 2485 MHz for Bluetooth. A narrow observation far from either edge can be missed. A wider observation can bring an edge within matching tolerance. The wiki entry titled `POCSAG` is skipped because its 25 and 932 MHz values are the outer bounds of several paging allocations.
 - `sigid-update` saves the generated `sigidwiki.json` cache beside the database selected by `--db` or `SDR_SWEEPER_DB`. Git ignores the cache. Run `sigid-update` again if upgrading from the original cache format. A failed refresh preserves the last complete cache.
 - Band tags and wiki candidates are hints, not identifications.
-- Raw CSVs and tool logs go to `raw/` next to the database.
+- Recordings and tool logs go to `raw/` next to the database.
 - Only one program can use the dongle at a time: stop AetherLink, SDR++ or GQRX before running these.
+
+### Survey activity and follow-up captures
+
+```sh
+uv run sdr-sweeper import-sweep paging.csv --engine rtl_power --timezone America/Los_Angeles
+uv run sdr-sweeper survey --range 902M:941M:2500 --range 433.05M:434.79M:5k --passes 2 --verify
+uv run sdr-sweeper report --run-id 1 --all-signals --format json
+```
+
+`import-sweep` preserves each measurement window and saves a copy of the CSV. An identical file imported with the same engine, time zone and threshold returns the existing run ID. Specify the time zone of the machine that recorded an `rtl_power` file when it differs from yours. Soapy timestamps are UTC.
+
+`survey` repeats each requested range. `--verify` adds one pass per range with a shifted lower edge and up to 10 dB less gain. If a survey stops partway through, its completed passes remain available under the survey run ID.
+
+In a run report, `seen/sampled` is the number of windows with a detection divided by the number that measured that frequency. The verification column shows the same count for the shifted passes. JSON includes the actual frequency coverage and timestamps of all windows and the individual detection times of each signal. Use `--format text` for a table.
+
+Replace the IDs in these examples with the IDs returned by your commands. `--survey-run-id` also accepts the ID of an imported or live sweep.
+
+```sh
+uv run sdr-sweeper capture-iq --frequency 929.6125M --seconds 10 --survey-run-id 1
+uv run sdr-sweeper ism -f 433.92M --seconds 90 --survey-run-id 1
+uv run sdr-sweeper capture-adsb --seconds 45 --survey-run-id 1
+uv run sdr-sweeper record-observations findings.json --source my-decoder --kind pager --capture-run-id 2
+```
+
+I/Q recordings use interleaved unsigned 8-bit samples (`.cu8`). ADS-B captures retain the raw frames and count checksum-valid DF17/18 frames and distinct addresses. The survey report includes decoded `rtl_433` packets and linked external findings. For P25, DMR or FLEX, use an external decoder on the recording and import a JSON array of findings. Each finding can include `frequency_hz`, `protocol`, `summary`, `evidence` and `reference` fields.
 
 ## 5. Claude's view: the MCP server
 
@@ -161,8 +186,8 @@ To start a fresh survey, use a new path such as `--db "$PWD/data/v2/sdr.db"` in 
 |---|---|
 | `schema`, `query` | Read the schema and run one read-only `SELECT` using common analytic functions |
 | `report` | The same summary as `sdr-sweeper report` |
-| `capture_ism`, `capture_sweep` | Run one capture at a time and store the results. Cancelling stops the radio program |
-| `record_observations` | Save findings from other tools, e.g. AetherLink aircraft keyed by `icao`. Each encoded observation or run record must fit in 1,047,552 bytes, including metadata and any run note. An oversized record rejects the batch. |
+| `capture_ism`, `capture_sweep`, `capture_survey`, `capture_iq`, `capture_adsb` | Run and store captures. Cancelling stops the radio program. Pass `survey_run_id` to link an ISM, I/Q or ADS-B follow-up. |
+| `record_observations` | Save findings from other tools and optionally supply `capture_run_id`. Each encoded observation or run record must fit in 1,047,552 bytes, including metadata and any run note. An oversized record rejects the batch. |
 | `identify`, `update_sigidwiki` | Band + sigidwiki candidates; refresh the wiki cache |
 
 [AetherLink](https://github.com/N-Erickson/AetherLink-SDR-MCP) drives the radio live but keeps nothing. `record_observations` is how its aircraft, ships, pagers and ISM devices join the same history as everything else.

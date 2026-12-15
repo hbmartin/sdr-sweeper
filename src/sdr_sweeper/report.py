@@ -6,11 +6,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sdr_sweeper import sigid
+from sdr_sweeper import sigid, survey_report
 
 if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Sequence
+    from typing import Any
 
     from sdr_sweeper.sigid import SigEntry
 
@@ -29,6 +30,82 @@ def _table(headers: Sequence[str], rows: Sequence[Sequence[object]]) -> list[str
 
 def _mhz(hz: float) -> str:
     return f"{hz / 1e6:.3f}"
+
+
+def _verification(item: dict[str, Any]) -> str:
+    if item["verification_sampled"]:
+        return f"{item['verification_seen']}/{item['verification_sampled']}"
+    return "outside coverage" if item["verification_outside_coverage"] else ""
+
+
+def render_capture(data: dict[str, Any]) -> str:
+    """Render per-window activity and any linked decoder observations."""
+    windows = data["windows"]
+    incomplete = sum(not window["complete"] for window in windows)
+    lines = [
+        f"Run {data['run_id']} ({data['kind']}, {data['status']})",
+        (
+            f"{len(windows)} sweep windows ({incomplete} incomplete),"
+            f" {data['total_signals']} signals"
+        ),
+    ]
+    if data["note"]:
+        lines.append(data["note"])
+    if data["signals"]:
+        rows = [
+            (
+                f"{item['peak_hz'] / 1e6:.6f}",
+                f"{item['low_hz'] / 1e6:.6f}-{item['high_hz'] / 1e6:.6f}",
+                f"{item['seen']}/{item['sampled']}",
+                _verification(item),
+                f"{item['above_floor_db']:.1f}",
+                item["first_seen"],
+                item["last_seen"],
+                item["band"] or "?",
+            )
+            for item in data["signals"]
+        ]
+        lines.extend(
+            _table(
+                [
+                    "peak MHz",
+                    "detected span MHz",
+                    "seen/sampled",
+                    "verification",
+                    "above floor",
+                    "first detected (UTC)",
+                    "last detected (UTC)",
+                    "likely band (US)",
+                ],
+                rows,
+            )
+        )
+    for run in data["runs"]:
+        artifact = run["params"].get("artifact")
+        if artifact:
+            lines.append(f"  Run {run['id']} recording  {artifact}")
+    if data["observations"]:
+        lines.extend(("", "== Linked observations =="))
+        for item in data["observations"]:
+            payload = item["data"]
+            frequency = payload.get("frequency_hz")
+            frequency_text = (
+                f"{frequency / 1e6:g} MHz"
+                if isinstance(frequency, (int, float))
+                else None
+            )
+            fields = (
+                frequency_text,
+                *(payload.get(key) for key in ("protocol", "evidence", "reference")),
+            )
+            detail = " · ".join(str(value) for value in fields if value)
+            lines.append(
+                f"  {item['source']} {item['kind']} {item['key'] or ''}"
+                f" (capture {item['capture_run_id'] or item['run_id']})  {detail}"
+            )
+            if summary := payload.get("summary"):
+                lines.append(f"    {summary}")
+    return "\n".join(lines)
 
 
 def _runs(conn: sqlite3.Connection) -> list[str]:
@@ -76,6 +153,18 @@ def _signals(
     ).fetchone()
     if run is None:
         return ["", "== Spectrum ==", "No completed sweep yet."]
+    scope = conn.execute(
+        "SELECT parent_id, (SELECT COUNT(*) FROM sweep_windows WHERE run_id = runs.id)"
+        " AS windows FROM runs WHERE id = ?",
+        (run["id"],),
+    ).fetchone()
+    if scope["parent_id"] is not None or scope["windows"] > 1:
+        return [
+            "",
+            render_capture(
+                survey_report.build(conn, scope["parent_id"] or run["id"], top)
+            ),
+        ]
     count = conn.execute(
         "SELECT COUNT(*) FROM signals WHERE run_id = ?", (run["id"],)
     ).fetchone()[0]
