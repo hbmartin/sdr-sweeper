@@ -386,6 +386,33 @@ def test_query_caps_result_columns(db: Path) -> None:
         mcp_server.read_only_query(db, f"SELECT {columns}")
 
 
+def _call(function: str, argument: str, count: int) -> str:
+    return f"{function}({', '.join([argument] * count)})"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT {_call(name, "'x'", mcp_server.QUERY_MAX_FUNCTION_ARGS + 1)}"
+        for name in ("concat", "json_array", "jsonb_array", "printf")
+    ]
+    + [
+        # Without the cap this built about 3 GB before SQLite reported TOOBIG.
+        f"SELECT {_call('jsonb_array', "printf('%.*c', 1000000, 'x')", 999)}"
+    ],
+)
+def test_query_caps_function_arguments(db: Path, sql: str) -> None:
+    cap = mcp_server.QUERY_MAX_FUNCTION_ARGS
+    with pytest.raises(ToolError, match=f"at most {cap} arguments per function"):
+        mcp_server.read_only_query(db, sql)
+
+
+def test_query_allows_function_arguments_up_to_cap(db: Path) -> None:
+    cap = mcp_server.QUERY_MAX_FUNCTION_ARGS
+    result = mcp_server.read_only_query(db, f"SELECT {_call('concat', "'1'", cap)}")
+    assert result["rows"] == [["1" * cap]]
+
+
 @pytest.mark.parametrize(
     ("budget", "row_count", "truncated"), [(4, 1, True), (8, 2, False)]
 )
