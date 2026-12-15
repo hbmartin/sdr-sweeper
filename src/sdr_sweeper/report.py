@@ -14,8 +14,6 @@ if TYPE_CHECKING:
 
     from sdr_sweeper.sigid import SigEntry
 
-CANDIDATE_CHARS = 60
-
 
 def _table(headers: Sequence[str], rows: Sequence[Sequence[object]]) -> list[str]:
     cells = [[("" if v is None else str(v)) for v in row] for row in rows]
@@ -69,17 +67,11 @@ def _devices(conn: sqlite3.Connection, top: int) -> list[str]:
     return out + _table(headers, [tuple(r) for r in rows])
 
 
-def _guesses(peak_hz: int, width_hz: int, entries: Sequence[SigEntry]) -> str:
-    names = [m.entry.name for m in sigid.candidates(peak_hz, entries, width_hz, 3)]
-    text = "; ".join(names)
-    return text if len(text) <= CANDIDATE_CHARS else text[: CANDIDATE_CHARS - 1] + "…"
-
-
 def _signals(
     conn: sqlite3.Connection, top: int, entries: Sequence[SigEntry]
 ) -> list[str]:
     run = conn.execute(
-        "SELECT id, started_at, params FROM runs WHERE kind = 'sweep' AND status = 'ok'"
+        "SELECT id, started_at FROM runs WHERE kind = 'sweep' AND status = 'ok'"
         " ORDER BY id DESC LIMIT 1"
     ).fetchone()
     if run is None:
@@ -100,25 +92,33 @@ def _signals(
         ),
     ]
     headers = ["peak MHz", "width kHz", "dB", "above floor", "likely band (US)"]
-    table_rows = [
-        (
+    if entries:
+        headers.append("sigidwiki candidates")
+    table_rows = []
+    references = []
+    for r in rows:
+        width_hz = r["high_hz"] - r["low_hz"]
+        row = (
             _mhz(r["peak_hz"]),
-            f"{(r['high_hz'] - r['low_hz']) / 1e3:.0f}",
+            f"{width_hz / 1e3:.0f}",
             f"{r['peak_db']:.1f}",
             f"{r['snr_db']:.1f}",
             r["band"] or "?",
         )
-        for r in rows
-    ]
-    if entries:
-        headers.append("sigidwiki candidates")
-        table_rows = [
-            (*row, _guesses(r["peak_hz"], r["high_hz"] - r["low_hz"], entries))
-            for row, r in zip(table_rows, rows, strict=True)
-        ]
+        if entries:
+            matches = sigid.candidates(r["peak_hz"], entries, width_hz, 3)
+            reference = f"[{len(table_rows) + 1}]" if matches else ""
+            row = (*row, reference)
+            if matches:
+                references.append(f"{reference} {r['peak_hz'] / 1e6:.6f} MHz")
+                references.extend(
+                    f"  {m.entry.name} ({sigid.match_detail(m)}) {m.entry.url}"
+                    for m in matches
+                )
+        table_rows.append(row)
     out += _table(headers, table_rows)
-    if not entries:
-        out.append("  (run `sdr-sweeper sigid-update` to add sigidwiki candidates)")
+    if references:
+        out += ["", "== Sigidwiki candidate references ==", *references]
     by_band = conn.execute(
         "SELECT COALESCE(band, '? (unallocated in table)') AS band, COUNT(*) AS n"
         " FROM signals WHERE run_id = ? GROUP BY 1 ORDER BY n DESC",
@@ -146,6 +146,8 @@ def render(
     conn: sqlite3.Connection,
     top: int = 25,
     entries: Sequence[SigEntry] = (),
+    *,
+    cache_hint: str = sigid.CLI_REFRESH_HINT,
 ) -> str:
     """Summarize captures, decoded devices, observations and the latest sweep.
 
@@ -157,4 +159,6 @@ def render(
         + _observations(conn)
         + _signals(conn, top, entries)
     )
+    if not entries:
+        sections.extend(("", cache_hint))
     return "\n".join(sections)

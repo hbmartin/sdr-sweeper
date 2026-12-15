@@ -10,16 +10,22 @@ time, reads its JSON output line by line and stores each decoded packet.
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING
 
 from sdr_sweeper import store
 from sdr_sweeper.models import IsmEvent
-from sdr_sweeper.tools import find_tool, log_summary, missing_note
+from sdr_sweeper.tools import (
+    CaptureCancelledError,
+    CaptureProcess,
+    find_tool,
+    log_summary,
+    missing_note,
+)
 
 if TYPE_CHECKING:
-    import sqlite3
     from collections.abc import Callable
     from pathlib import Path
 
@@ -114,45 +120,71 @@ def capture(
     settings: IsmSettings,
     raw_dir: Path,
     on_event: Callable[[IsmEvent], None] | None = None,
+    *,
+    control: CaptureProcess | None = None,
 ) -> IsmResult:
     """Run rtl_433 for ``settings.seconds`` and store every decoded packet."""
-    rtl_433 = find_tool("rtl_433")
+    control = control if control is not None else CaptureProcess()
     run_id = store.start_run(conn, "ism", asdict(settings))
     result = IsmResult(run_id=run_id, status="ok")
-    if rtl_433 is None:
-        result.status, result.note = "failed", missing_note("rtl_433")
-        store.finish_run(conn, run_id, result.status, result.note)
-        return result
+    try:
+        control.check_cancelled()
+        rtl_433 = find_tool("rtl_433")
+        if rtl_433 is None:
+            result.status, result.note = "failed", missing_note("rtl_433")
+        else:
+            _listen(
+                conn,
+                settings,
+                raw_dir,
+                rtl_433,
+                result,
+                on_event=on_event,
+                control=control,
+            )
+    except CaptureCancelledError, KeyboardInterrupt:
+        conn.rollback()
+        result.status = "interrupted"
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        conn.rollback()
+        result.status, result.note = "failed", f"rtl_433 capture failed: {exc}"
+    store.finish_run(conn, run_id, result.status, result.note)
+    return result
 
+
+def _listen(  # noqa: PLR0913 - capture state and event sink
+    conn: sqlite3.Connection,
+    settings: IsmSettings,
+    raw_dir: Path,
+    rtl_433: str,
+    result: IsmResult,
+    *,
+    on_event: Callable[[IsmEvent], None] | None,
+    control: CaptureProcess,
+) -> None:
     raw_dir.mkdir(parents=True, exist_ok=True)
-    log_path = raw_dir / f"ism-{run_id}.log"
-    rtl_log_path = raw_dir / f"ism-{run_id}.rtl_433.log"
+    log_path = raw_dir / f"ism-{result.run_id}.log"
+    rtl_log_path = raw_dir / f"ism-{result.run_id}.rtl_433.log"
     cmd = build_command(rtl_433, settings, rtl_log_path)
     with (
         log_path.open("w") as log,
-        subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-            cmd, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1
-        ) as proc,
+        control.open(cmd, stdout=subprocess.PIPE, stderr=log) as proc,
     ):
-        try:
-            if proc.stdout is not None:
-                for line in proc.stdout:
-                    event = parse_line(line, store.utc_now())
-                    if event is None:
-                        continue
-                    store.add_ism_event(conn, run_id, event)
-                    result.events += 1
-                    result.devices.add((event.model, event.device_id))
-                    if on_event is not None:
-                        on_event(event)
-        except KeyboardInterrupt:
-            proc.terminate()
-            result.status = "interrupted"
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                control.check_cancelled()
+                event = parse_line(line, store.utc_now())
+                if event is None:
+                    continue
+                store.add_ism_event(conn, result.run_id, event)
+                result.events += 1
+                result.devices.add((event.model, event.device_id))
+                if on_event is not None:
+                    on_event(event)
         returncode = proc.wait()
 
-    if result.status == "ok" and returncode != 0:
+    control.check_cancelled()
+    if returncode != 0:
         result.status = "failed"
         detail = log_summary(rtl_log_path, log_path)
         result.note = f"rtl_433 exited {returncode}: {detail}"
-    store.finish_run(conn, run_id, result.status, result.note)
-    return result

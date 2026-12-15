@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 import pytest
@@ -153,39 +154,39 @@ def test_parse_hz_rejects_junk() -> None:
 
 
 def test_store_and_report_round_trip(tmp_path: Path) -> None:
-    conn = store.connect(tmp_path / "sdr.db")
-    run = store.start_run(conn, "ism", {"seconds": 1})
-    for line, ts in (
-        (ACURITE, "2026-12-14T19:20:01Z"),
-        (ACURITE, "2026-12-14T19:21:01Z"),
-        (TPMS, "2026-12-14T19:20:09Z"),
-    ):
-        event = ism.parse_line(line, ts)
-        assert event is not None
-        store.add_ism_event(conn, run, event)
-    store.finish_run(conn, run, "ok")
+    with closing(store.connect(tmp_path / "sdr.db")) as conn:
+        run = store.start_run(conn, "ism", {"seconds": 1})
+        for line, ts in (
+            (ACURITE, "2026-12-14T19:20:01Z"),
+            (ACURITE, "2026-12-14T19:21:01Z"),
+            (TPMS, "2026-12-14T19:20:09Z"),
+        ):
+            event = ism.parse_line(line, ts)
+            assert event is not None
+            store.add_ism_event(conn, run, event)
+        store.finish_run(conn, run, "ok")
 
-    sweep_run = store.start_run(conn, "sweep", {})
-    bins = _flat_spectrum_with({98_000_000: -20.0})
-    store.add_bins(conn, sweep_run, bins)
-    store.add_signals(conn, sweep_run, sweep.find_signals(bins))
-    store.finish_run(conn, sweep_run, "ok")
+        sweep_run = store.start_run(conn, "sweep", {})
+        bins = _flat_spectrum_with({98_000_000: -20.0})
+        store.add_bins(conn, sweep_run, bins)
+        store.add_signals(conn, sweep_run, sweep.find_signals(bins))
+        store.finish_run(conn, sweep_run, "ok")
 
-    devices = conn.execute(
-        "SELECT model, packets FROM devices ORDER BY packets DESC"
-    ).fetchall()
-    assert [tuple(d) for d in devices] == [("Acurite-Tower", 2), ("Schrader", 1)]
+        devices = conn.execute(
+            "SELECT model, packets FROM devices ORDER BY packets DESC"
+        ).fetchall()
+        assert [tuple(d) for d in devices] == [("Acurite-Tower", 2), ("Schrader", 1)]
 
-    text = report.render(conn)
-    assert "Acurite-Tower" in text
-    assert "Schrader" in text
-    assert "98.000" in text
-    assert "FM broadcast" in text
+        text = report.render(conn)
+        assert "Acurite-Tower" in text
+        assert "Schrader" in text
+        assert "98.000" in text
+        assert "FM broadcast" in text
 
 
 def test_report_on_empty_store() -> None:
-    conn = store.connect(":memory:")
-    assert "No captures yet" in report.render(conn)
+    with closing(store.connect(":memory:")) as conn:
+        assert "No captures yet" in report.render(conn)
 
 
 def test_capture_fails_cleanly_without_tools(
@@ -193,12 +194,12 @@ def test_capture_fails_cleanly_without_tools(
 ) -> None:
     monkeypatch.setattr("sdr_sweeper.ism.find_tool", lambda _name: None)
     monkeypatch.setattr("sdr_sweeper.sweep.find_tool", lambda _name: None)
-    conn = store.connect(":memory:")
-    ism_result = ism.capture(conn, ism.IsmSettings(seconds=1), tmp_path)
-    sweep_result = sweep.capture(conn, sweep.SweepSettings(), tmp_path)
-    assert ism_result.status == "failed"
-    assert sweep_result.status == "failed"
-    assert sweep_result.note is not None
-    assert "soapy_power not found" in sweep_result.note
-    statuses = [r[0] for r in conn.execute("SELECT status FROM runs ORDER BY id")]
-    assert statuses == ["failed", "failed"]
+    with closing(store.connect(":memory:")) as conn:
+        ism_result = ism.capture(conn, ism.IsmSettings(seconds=1), tmp_path)
+        sweep_result = sweep.capture(conn, sweep.SweepSettings(), tmp_path)
+        assert ism_result.status == "failed"
+        assert sweep_result.status == "failed"
+        assert sweep_result.note is not None
+        assert "soapy_power not found" in sweep_result.note
+        statuses = [r[0] for r in conn.execute("SELECT status FROM runs ORDER BY id")]
+        assert statuses == ["failed", "failed"]

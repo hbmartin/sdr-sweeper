@@ -6,14 +6,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
 
 from sdr_sweeper import cli, mcp_server, report, sigid, store, sweep, tools
 from sdr_sweeper.models import Bin
+
+if TYPE_CHECKING:
+    from typing import TextIO
 
 # --- sweep engines -----------------------------------------------------------
 
@@ -47,11 +52,10 @@ def test_rtl_power_engine_still_available() -> None:
 def test_unknown_engine_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unknown sweep engine"):
         sweep.build_command("x", sweep.SweepSettings(engine="hackrf_sweep"), Path("o"))
-    conn = store.connect(":memory:")
-    result = sweep.capture(conn, sweep.SweepSettings(engine="hackrf_sweep"), tmp_path)
-    assert result.status == "failed"
-    assert result.note is not None
-    assert "unknown sweep engine" in result.note
+    with closing(store.connect(":memory:")) as conn:
+        with pytest.raises(sweep.SweepSettingsError, match="unknown sweep engine"):
+            sweep.capture(conn, sweep.SweepSettings(engine="hackrf_sweep"), tmp_path)
+        assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
 
 
 def test_parse_csv_reads_soapy_power_rows() -> None:
@@ -60,9 +64,10 @@ def test_parse_csv_reads_soapy_power_rows() -> None:
         "2026-12-14, 11:20:01, 88000000.0, 89000000.0, 250000.0, 4800,"
         " -71.2345, -70.5, -40.25, -71.0"
     )
-    bins = sweep.parse_csv([row])
+    bins = sweep.parse_csv([row], engine="soapy_power")
     assert [b.freq_hz for b in bins] == [88_000_000, 88_250_000, 88_500_000, 88_750_000]
     assert bins[2].power_db == pytest.approx(-40.25)
+    assert bins[0].ts == "2026-12-14T11:20:01Z"
 
 
 def test_find_tool_looks_beyond_path(
@@ -118,26 +123,33 @@ def _entries() -> list[sigid.SigEntry]:
     return [sigid.parse_entry(name, r) for name, r in raw.items()]
 
 
-def test_parse_entry_treats_far_apart_pair_as_a_range() -> None:
-    pocsag = sigid.parse_entry("POCSAG", POCSAG)
-    assert pocsag.freqs_hz == ()
-    assert (pocsag.min_hz, pocsag.max_hz) == (25_000_000, 932_000_000)
-    assert pocsag.mode == "NFM"
-    vario = sigid.parse_entry("Vario", VARIO)
-    assert vario.freqs_hz == (462_610_000, 462_725_000)  # close pair: real frequencies
+def test_discrete_radiobeacon_channels_keep_their_rank() -> None:
+    beacon = sigid.parse_entry(
+        "Distress Radiobeacon (Analog)",
+        _result(
+            "https://www.sigidwiki.com/wiki/Distress_Radiobeacon_(Analog)",
+            Frequencies=[121_500_000, 243_000_000],
+            Frequency_min=[121_500_000],
+            Frequency_max=[243_000_000],
+        ),
+    )
+    for carrier in (121_500_000, 243_000_000):
+        (match,) = sigid.candidates(carrier, [beacon])
+        assert (match.kind, match.distance_hz) == ("frequency", 0)
+    assert sigid.candidates(170_000_000, [beacon]) == []
 
 
 def test_candidates_rank_listed_frequency_then_narrowest_range() -> None:
     found = sigid.candidates(433_900_000, _entries())
-    assert [m.entry.name for m in found] == ["Acurite", "ISM 433", "POCSAG"]
+    assert [m.entry.name for m in found] == ["Acurite", "ISM 433"]
     assert found[0].kind == "frequency"
     assert found[0].distance_hz == 20_000
-    assert [m.kind for m in found[1:]] == ["range", "range"]
+    assert found[1].kind == "range"
 
 
-def test_pocsag_endpoint_is_not_an_exact_match() -> None:
-    found = sigid.candidates(932_000_000, _entries())
-    assert [(m.entry.name, m.kind) for m in found] == [("POCSAG", "range")]
+@pytest.mark.parametrize("frequency", [25_000_000, 170_000_000, 932_000_000])
+def test_pocsag_catalog_bounds_are_not_candidates(frequency: int) -> None:
+    assert sigid.candidates(frequency, _entries()) == []
 
 
 def test_candidates_outside_every_entry() -> None:
@@ -169,6 +181,103 @@ def test_load_without_cache_is_empty(tmp_path: Path) -> None:
     assert sigid.load(tmp_path / "missing.json") == []
 
 
+@pytest.mark.parametrize(
+    "old_payload", ['{"entries": []}', '{"version": 2, "entries": [']
+)
+def test_cli_survives_legacy_and_corrupt_cache(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], old_payload: str
+) -> None:
+    cache = tmp_path / "sigidwiki.json"
+    cache.write_text(old_payload)
+    args = ["--db", str(tmp_path / "survey.db")]
+    assert cli.main([*args, "identify", "433.92M"]) == 0
+    assert cli.main([*args, "report"]) == 0
+    output = capsys.readouterr().out
+    assert "433 MHz ISM" in output
+    assert "No captures yet" in output
+    assert output.count("sigid-update") == 2
+    assert (
+        sigid.update(
+            cache, fetch=lambda _: {"query": {"results": {"Acurite": ACURITE}}}
+        )
+        == 1
+    )
+    assert [e.name for e in sigid.load(cache)] == ["Acurite"]
+
+
+def test_identify_limit_must_be_positive(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as error:
+        cli.main(["identify", "433.92M", "--limit", "0"])
+    assert error.value.code == 2
+    assert "positive integer" in capsys.readouterr().err
+    with pytest.raises(ToolError, match="positive"):
+        mcp_server.identify_frequency(433.92, _entries(), limit=0)
+
+
+@pytest.mark.parametrize("bad_page_index", [0, 1])
+def test_api_error_preserves_previous_cache(
+    tmp_path: Path, bad_page_index: int
+) -> None:
+    cache = tmp_path / "sigidwiki.json"
+    initial = {"query": {"results": {"Acurite": ACURITE}}}
+    sigid.update(cache, fetch=lambda _: initial)
+    saved = cache.read_bytes()
+    pages = iter(
+        [
+            *(
+                [{"query": {"results": {"Vario": VARIO}}, "query-continue-offset": 1}]
+                * bad_page_index
+            ),
+            {"error": {"code": "temporary", "info": "Try again later"}},
+        ]
+    )
+    with pytest.raises(sigid.RefreshError, match="API error"):
+        sigid.update(cache, fetch=lambda _: next(pages), pause_s=0)
+    assert cache.read_bytes() == saved
+
+
+@pytest.mark.parametrize(
+    ("offset", "error"), [(0, "did not advance"), (1, "page limit")]
+)
+def test_incomplete_pagination_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, offset: int, error: str
+) -> None:
+    monkeypatch.setattr(sigid, "MAX_PAGES", 1)
+    page = {"query": {"results": {"Acurite": ACURITE}}, "query-continue-offset": offset}
+    with pytest.raises(sigid.RefreshError, match=error):
+        sigid.fetch_entries(fetch=lambda _: page, pause_s=0)
+
+
+def test_cache_publication_preserves_old_data_until_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "sigidwiki.json"
+    sigid.update(cache, fetch=lambda _: {"query": {"results": {"Acurite": ACURITE}}})
+    saved = cache.read_bytes()
+
+    def dump_with_concurrent_read(payload: dict[str, Any], output: TextIO) -> None:
+        encoded = json.dumps(payload)
+        output.write(encoded[:10])
+        output.flush()
+        assert [e.name for e in sigid.load(cache)] == ["Acurite"]
+        output.write(encoded[10:])
+
+    def fail_to_publish(pending: Path, destination: Path) -> Path:
+        assert destination == cache
+        assert pending.parent == cache.parent
+        assert [e.name for e in sigid.load(destination)] == ["Acurite"]
+        assert [e.name for e in sigid.load(pending)] == ["Vario"]
+        msg = "simulated failed replacement"
+        raise OSError(msg)
+
+    monkeypatch.setattr(sigid.json, "dump", dump_with_concurrent_read)
+    monkeypatch.setattr(Path, "replace", fail_to_publish)
+    with pytest.raises(OSError, match="failed replacement"):
+        sigid.update(cache, fetch=lambda _: {"query": {"results": {"Vario": VARIO}}})
+    assert cache.read_bytes() == saved
+    assert list(tmp_path.iterdir()) == [cache]
+
+
 # --- MCP server ---------------------------------------------------------------
 
 
@@ -198,8 +307,8 @@ def test_query_reads_rows(db: Path) -> None:
     ],
 )
 def test_query_cannot_modify(db: Path, sql: str) -> None:
-    result = mcp_server.read_only_query(db, sql)
-    assert "error" in result
+    with pytest.raises(ToolError):
+        mcp_server.read_only_query(db, sql)
     left = mcp_server.read_only_query(db, "SELECT COUNT(*) FROM runs")
     assert left["rows"] == [[1]]
 
@@ -213,7 +322,47 @@ def test_query_truncates_and_reports_missing_db(db: Path, tmp_path: Path) -> Non
     )
     assert len(result["rows"]) == 10
     assert result["truncated"] is True
-    assert "error" in mcp_server.read_only_query(tmp_path / "nope.db", "SELECT 1")
+    with pytest.raises(ToolError, match="no database"):
+        mcp_server.read_only_query(tmp_path / "nope.db", "SELECT 1")
+
+
+def test_query_reports_deadline(db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mcp_server, "QUERY_SECONDS", 0)
+    with pytest.raises(ToolError, match="interrupted"):
+        mcp_server.read_only_query(
+            db,
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL"
+            " SELECT x+1 FROM n WHERE x<10000) SELECT SUM(x) FROM n",
+        )
+
+
+@pytest.mark.parametrize(
+    "action", [sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_PRAGMA, sqlite3.SQLITE_UPDATE]
+)
+def test_query_authorizer_denies_non_query_operations(action: int) -> None:
+    assert (
+        mcp_server.authorize_query(action, None, None, "main", None)
+        == sqlite3.SQLITE_DENY
+    )
+
+
+def test_query_authorizer_allows_only_survey_reads() -> None:
+    authorize = mcp_server.authorize_query
+    assert (
+        authorize(sqlite3.SQLITE_READ, "runs", "id", "main", None) == sqlite3.SQLITE_OK
+    )
+    assert (
+        authorize(sqlite3.SQLITE_READ, "sqlite_schema", "name", "main", None)
+        == sqlite3.SQLITE_OK
+    )
+    assert (
+        authorize(sqlite3.SQLITE_READ, "unknown", "id", "main", None)
+        == sqlite3.SQLITE_DENY
+    )
+    assert (
+        authorize(sqlite3.SQLITE_READ, "runs", "id", "temp", None)
+        == sqlite3.SQLITE_DENY
+    )
 
 
 def test_saved_observations_show_up_in_report(db: Path) -> None:
@@ -281,7 +430,15 @@ def test_report_adds_sigidwiki_candidates(db: Path) -> None:
         with_wiki = report.render(conn, entries=_entries())
         without = report.render(conn)
     assert "sigidwiki candidates" in with_wiki
-    assert "Acurite; ISM 433; POCSAG" in with_wiki
+    assert "[1] 434.000000 MHz" in with_wiki
+    assert (
+        "Acurite (80 kHz from a listed frequency) https://www.sigidwiki.com/wiki/Acurite"
+        in with_wiki
+    )
+    assert (
+        "ISM 433 (inside its 1.74 MHz range) https://www.sigidwiki.com/wiki/ISM_433"
+        in with_wiki
+    )
     assert "sdr-sweeper sigid-update" in without
 
 
@@ -308,17 +465,44 @@ def test_wide_bandwidth_does_not_match_far_away() -> None:
         "5G NR",
         _result(
             "https://www.sigidwiki.com/wiki/5G",
-            Frequencies=[700000000],
+            Frequencies=[
+                600_000_000,
+                700_000_000,
+                850_000_000,
+                900_000_000,
+                2_500_000_000,
+                3_600_000_000,
+                3_700_000_000,
+                28_000_000_000,
+                39_000_000_000,
+                50_000_000_000,
+            ],
+            Frequency_min=[600_000_000],
+            Frequency_max=[50_000_000_000],
             Bandwidth=[400000000],
         ),
     )
     assert [m.entry.name for m in sigid.candidates(705_000_000, [nr])] == ["5G NR"]
-    assert sigid.candidates(890_000_000, [nr]) == []
+    assert sigid.candidates(1_090_000_000, [nr]) == []
+
+
+def test_aprs_frequency_summary_does_not_fill_gaps() -> None:
+    aprs = sigid.parse_entry(
+        "Automatic Packet Reporting System (APRS)",
+        _result(
+            "https://www.sigidwiki.com/wiki/APRS",
+            Frequencies=[144_390_000, 144_575_000, 145_825_000, 432_500_000],
+            Frequency_min=[144_390_000],
+            Frequency_max=[432_500_000],
+        ),
+    )
+    assert sigid.candidates(144_390_000, [aprs])[0].kind == "frequency"
+    assert sigid.candidates(300_000_000, [aprs]) == []
 
 
 def test_identify_counts_all_matches() -> None:
     result = mcp_server.identify_frequency(433.92, _entries(), limit=1)
-    assert result["sigidwiki_matches"] == 3
+    assert result["sigidwiki_matches"] == 2
     assert len(result["sigidwiki"]) == 1
 
 
