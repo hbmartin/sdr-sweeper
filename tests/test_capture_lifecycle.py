@@ -9,16 +9,20 @@ import os
 import sys
 import time
 from contextlib import closing
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import anyio
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
-from sdr_sweeper import cli, ism, mcp_server, store, sweep
+from sdr_sweeper import cli, ism, mcp_server, store, sweep, tools
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Callable
+
+# Captured before the autouse fixture replaces it with a test directory.
+REAL_LOCK_DIR: Callable[[], Path] = tools._lock_dir  # noqa: SLF001 - test the default
 
 CSV_ROW = (
     "2026-12-14, 20:00:00, 88000000.0, 88960000.0, 240000.0, 4, -70, -45, -70, -80"
@@ -171,3 +175,51 @@ def test_mcp_cancellation_reaps_receiver_and_keeps_ism_packets(
                 "SELECT kind, status, ended_at IS NOT NULL FROM runs ORDER BY id"
             )
         ] == [("ism", "interrupted", 1), ("sweep", "failed", 1)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX account database")
+def test_receiver_lock_path_ignores_tmpdir_and_home(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pwd  # noqa: PLC0415 - POSIX only
+
+    monkeypatch.setenv("TMPDIR", "/var/folders/elsewhere")
+    monkeypatch.setenv("HOME", "/nonexistent")
+    from_shell = REAL_LOCK_DIR()
+    monkeypatch.delenv("TMPDIR")
+    monkeypatch.delenv("HOME")
+    assert REAL_LOCK_DIR() == from_shell
+    assert from_shell == Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache/sdr-sweeper"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+@pytest.mark.parametrize("unsafe", ["writable", "symlink"])
+def test_receiver_refuses_lock_directory_others_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unsafe: str
+) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    lock_dir = shared
+    if unsafe == "symlink":
+        shared.chmod(0o700)
+        lock_dir = tmp_path / "link"
+        lock_dir.symlink_to(shared)
+    monkeypatch.setattr(tools, "_lock_dir", lambda: lock_dir)
+    with (
+        pytest.raises(OSError, match="unsafe receiver lock directory"),
+        tools.CaptureProcess().receiver(),
+    ):
+        pass
+
+
+def test_second_capture_process_finds_the_receiver_busy() -> None:
+    with tools.CaptureProcess().receiver():
+        with (
+            pytest.raises(OSError, match="receiver is busy"),
+            tools.CaptureProcess().receiver(),
+        ):
+            pass
+        assert oct(tools.receiver_lock_path().stat().st_mode & 0o777) == "0o600"
+    with tools.CaptureProcess().receiver():
+        pass
