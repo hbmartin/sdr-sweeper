@@ -160,11 +160,11 @@ claude mcp add sdr-sweeper -s local -- uv run --directory "$PWD" sdr-sweeper --d
 | `schema`, `query` | Read the schema and run one read-only `SELECT` using common analytic functions (10 s query limit) |
 | `report` | The same summary as `sdr-sweeper report` |
 | `capture_ism`, `capture_sweep` | Run one capture at a time and store the results. Cancelling stops the radio program |
-| `record_observations` | Save findings from other tools, e.g. AetherLink aircraft keyed by `icao` |
+| `record_observations` | Save findings from other tools, e.g. AetherLink aircraft keyed by `icao`. Each item, as JSON, and the note must be at most 1 MiB |
 | `identify`, `update_sigidwiki` | Band + sigidwiki candidates; refresh the wiki cache |
 
 [AetherLink](https://github.com/N-Erickson/AetherLink-SDR-MCP) drives the radio live but keeps nothing. `record_observations` is how its aircraft, ships, pagers and ISM devices join the same history as everything else.
 
-`query` supports survey tables, views, and SQL schema metadata. Binary cells use `{"type":"blob","base64":"…"}`. Non-finite numbers use `{"type":"float","value":"Infinity"}`, with `"-Infinity"` and `"NaN"` for the other values. SQL `NULL` is returned as JSON `null`. The server upgrades pre-observations databases when it starts.
+`query` supports survey tables, views, and SQL schema metadata. Binary cells use `{"type":"blob","base64":"…"}`. Non-finite numbers use `{"type":"float","value":"Infinity"}`, with `"-Infinity"` and `"NaN"` for the other values. SQL `NULL` is returned as JSON `null`. A query may build or read values of up to 1 MiB and return up to 100 columns. A result stops at `max_rows` rows (at most 1000) or about 16 MiB of text and blobs, whichever comes first, and is then marked `"truncated": true`. The server upgrades pre-observations databases when it starts.
 
 Analytic functions depend on the SQLite library linked to Python. Math functions require `SQLITE_ENABLE_MATH_FUNCTIONS`. MCP queries using `json_each` or `json_tree` require SQLite 3.41 or later with JSON support. `jsonb_each` and `jsonb_tree` require SQLite 3.51 or later with JSON support. The server can start and run basic queries without these optional features.

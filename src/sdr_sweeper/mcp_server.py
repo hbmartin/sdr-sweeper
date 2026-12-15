@@ -10,6 +10,7 @@ AetherLink (aircraft, ships, pagers, ISM devices) can be saved with
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import time
@@ -30,6 +31,13 @@ if TYPE_CHECKING:
 
 MAX_ROWS = 1000
 QUERY_SECONDS = 10.0
+# One SQLite function call runs to completion before the deadline is checked, so
+# cap every value a query builds or reads. Stored observations obey the same cap
+# so that queries can always read them back.
+MAX_VALUE_BYTES = 1 << 20
+QUERY_MAX_COLUMNS = 100
+# Text and blob bytes in one query result; later rows are dropped as truncated.
+QUERY_MAX_BYTES = 16 << 20
 MAX_ISM_SECONDS = 900
 TOP_SIGNALS = 15
 QUERY_TABLES = frozenset(
@@ -130,6 +138,25 @@ def _json_cell(value: object) -> object:
     return value
 
 
+def _fetch_rows(cursor: sqlite3.Cursor, limit: int) -> tuple[list[Any], bool]:
+    """Read up to ``limit`` rows whose text and blobs fit in ``QUERY_MAX_BYTES``."""
+    rows: list[Any] = []
+    used = 0
+    for row in cursor:
+        size = sum(len(cell) for cell in row if isinstance(cell, str | bytes))
+        if len(rows) == limit or used + size > QUERY_MAX_BYTES:
+            if not rows:
+                msg = (
+                    f"one result row holds over {QUERY_MAX_BYTES} bytes of text or"
+                    " blobs; select fewer columns or a substr() of large values"
+                )
+                raise ToolError(msg)
+            return rows, True
+        used += size
+        rows.append(row)
+    return rows, False
+
+
 def read_only_query(db: Path, sql: str, max_rows: int = 200) -> dict[str, Any]:
     """Run one SQL statement against ``db`` without any way to modify it."""
     if not db.exists():
@@ -139,6 +166,8 @@ def read_only_query(db: Path, sql: str, max_rows: int = 200) -> dict[str, Any]:
     deadline = time.monotonic() + QUERY_SECONDS
     try:
         with closing(store.connect_read_only(db)) as conn:
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, QUERY_MAX_COLUMNS)
             conn.execute("PRAGMA query_only = ON")
             conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
             # Keep the relation names and the user's statement on the same snapshot.
@@ -149,14 +178,19 @@ def read_only_query(db: Path, sql: str, max_rows: int = 200) -> dict[str, Any]:
                 msg = "query expects one SELECT statement"
                 raise ToolError(msg)
             columns = [d[0] for d in cursor.description]
-            rows = cursor.fetchmany(limit + 1)
+            rows, truncated = _fetch_rows(cursor, limit)
     except sqlite3.Error as exc:
         msg = f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, sqlite3.DataError) and "too big" in str(exc):
+            msg += (
+                f" (query values are limited to {MAX_VALUE_BYTES} bytes;"
+                " select a substr() of large text or narrow the query)"
+            )
         raise ToolError(msg) from exc
     return {
         "columns": columns,
-        "rows": [[_json_cell(cell) for cell in row] for row in rows[:limit]],
-        "truncated": len(rows) > limit,
+        "rows": [[_json_cell(cell) for cell in row] for row in rows],
+        "truncated": truncated,
     }
 
 
@@ -168,6 +202,13 @@ def schema_text(db: Path) -> str:
             " AND name NOT LIKE 'sqlite_%' ORDER BY type DESC, name"
         ).fetchall()
     return ";\n\n".join(r[0] for r in rows) + ";"
+
+
+def _check_stored_size(label: str, text: str | None) -> None:
+    """Refuse a value that ``query`` could not read back."""
+    if text is not None and len(text.encode()) > MAX_VALUE_BYTES:
+        msg = f"{label} is over the {MAX_VALUE_BYTES}-byte limit for stored values"
+        raise ToolError(msg)
 
 
 def save_observations(  # noqa: PLR0913 - mirrors the MCP tool's arguments
@@ -187,11 +228,18 @@ def save_observations(  # noqa: PLR0913 - mirrors the MCP tool's arguments
         return str(item[key_field])
 
     params = {"source": source, "kind": kind, "items": len(items), "key": key_field}
+    # Serialized as store.start_run and store.add_observations will store them.
+    _check_stored_size("source, kind or key_field", json.dumps(params, sort_keys=True))
+    _check_stored_size("note", note)
+    keyed: list[tuple[str | None, dict[str, Any]]] = []
+    for index, item in enumerate(items):
+        key = key_of(item)
+        _check_stored_size(f"items[{index}]", json.dumps(item, sort_keys=True))
+        _check_stored_size(f"items[{index}] key", key)
+        keyed.append((key, item))
     with closing(store.connect(db)) as conn, conn:
         run_id = store.start_run(conn, "import", params, commit=False)
-        saved = store.add_observations(
-            conn, run_id, source, kind, ((key_of(i), i) for i in items), commit=False
-        )
+        saved = store.add_observations(conn, run_id, source, kind, keyed, commit=False)
         store.finish_run(conn, run_id, "ok", note, commit=False)
     return {"run_id": run_id, "saved": saved}
 
