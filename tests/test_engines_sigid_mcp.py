@@ -339,32 +339,45 @@ def test_query_reports_deadline(db: Path, monkeypatch: pytest.MonkeyPatch) -> No
 @pytest.mark.parametrize(
     "sql",
     [
-        f"SELECT length(printf('%.*c', {mcp_server.MAX_VALUE_BYTES + 1}, 'x'))",
-        # Doubling with || needs no function, so the cap must not depend on them.
+        "SELECT length(printf('%.*c', 4097, 'x'))",
+        # The independent recursion limit keeps the fixture small if the cap fails.
         (
-            "WITH RECURSIVE r(s) AS (SELECT 'x' UNION ALL SELECT s || s FROM r)"
+            "WITH RECURSIVE r(s, step) AS (VALUES('abc', 0) UNION ALL"
+            " SELECT s || s, step + 1 FROM r WHERE step < 11)"
             " SELECT max(length(s)) FROM r"
         ),
         (
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n"
-            " WHERE i < 1000) SELECT length(group_concat(printf('%.*c', 4096, i)))"
+            " WHERE i < 5) SELECT length(group_concat(printf('%.*c', 1024, i)))"
             " FROM n"
         ),
     ],
 )
-def test_query_caps_value_size(db: Path, sql: str) -> None:
-    with pytest.raises(ToolError, match="limited to 1048576 bytes"):
+def test_query_caps_value_size(
+    db: Path, sql: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_server, "MAX_VALUE_BYTES", 4096)
+    with pytest.raises(ToolError, match="limited to 4096 bytes"):
         mcp_server.read_only_query(db, sql)
 
 
-def test_query_reads_values_up_to_the_cap(db: Path) -> None:
+def test_query_builds_values_just_under_the_cap(db: Path) -> None:
     cap = mcp_server.MAX_VALUE_BYTES
-    # SQLite reads stored values up to the cap; values it builds must stay under.
-    mcp_server.save_observations(db, "s", "k", [{"v": "x" * (cap - 9)}])
-    stored = mcp_server.read_only_query(db, "SELECT length(data) FROM observations")
-    assert stored["rows"] == [[cap]]
     built = mcp_server.read_only_query(db, f"SELECT printf('%.*c', {cap - 1}, 'x')")
     assert len(built["rows"][0][0]) == cap - 1
+
+
+def test_import_near_record_limit_can_be_sorted_and_deduplicated(db: Path) -> None:
+    item = {"key": "sample", "value": "x" * (mcp_server.MAX_IMPORT_RECORD_BYTES - 128)}
+    mcp_server.save_observations(db, "s", "k", [item], key_field="key")
+
+    ordered = mcp_server.read_only_query(db, "SELECT * FROM observations ORDER BY ts")
+    (row,) = ordered["rows"]
+    assert json.loads(row[-1]) == item
+    distinct = mcp_server.read_only_query(
+        db, "SELECT DISTINCT kind, data FROM observations"
+    )
+    assert distinct["rows"] == [["k", row[-1]]]
 
 
 def test_query_caps_result_columns(db: Path) -> None:
@@ -373,45 +386,66 @@ def test_query_caps_result_columns(db: Path) -> None:
         mcp_server.read_only_query(db, f"SELECT {columns}")
 
 
-def test_query_truncates_at_result_byte_budget(
+@pytest.mark.parametrize(
+    ("budget", "row_count", "truncated"), [(4, 1, True), (8, 2, False)]
+)
+def test_query_counts_utf8_text_and_blob_bytes(
+    db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    budget: int,
+    row_count: int,
+    *,
+    truncated: bool,
+) -> None:
+    monkeypatch.setattr(mcp_server, "QUERY_MAX_BYTES", budget)
+    result = mcp_server.read_only_query(
+        db, "SELECT 'é', X'0001' UNION ALL SELECT '界', X'02'"
+    )
+    rows = [
+        ["é", {"type": "blob", "base64": "AAE="}],
+        ["界", {"type": "blob", "base64": "Ag=="}],
+    ]
+    assert result["rows"] == rows[:row_count]
+    assert result["truncated"] is truncated
+
+
+def test_query_rejects_first_row_over_byte_budget(
     db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(mcp_server, "QUERY_MAX_BYTES", 1000)
-    # Ten rows of 100 characters fill the budget exactly; the eleventh is dropped.
-    result = mcp_server.read_only_query(
-        db,
-        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n LIMIT 50)"
-        " SELECT x, printf('%.*c', 100, 'x') FROM n",
-    )
-    assert [row[0] for row in result["rows"]] == list(range(1, 11))
-    assert result["truncated"] is True
-    with pytest.raises(ToolError, match="one result row holds over 1000 bytes"):
-        mcp_server.read_only_query(db, "SELECT printf('%.*c', 1001, 'x')")
+    monkeypatch.setattr(mcp_server, "QUERY_MAX_BYTES", 4)
+    with pytest.raises(ToolError, match="one result row holds over 4 bytes"):
+        mcp_server.read_only_query(db, "SELECT '🙂', X'01'")
 
 
 @pytest.mark.parametrize(
-    ("field", "kwargs"),
+    "kwargs",
     [
-        ("items\\[1\\]", {"items": [{"icao": "A"}, {"blob": "x" * (1 << 20)}]}),
-        ("note", {"note": "n" * ((1 << 20) + 1)}),
-        ("source, kind or key_field", {"source": "s" * (1 << 20)}),
+        pytest.param({"items": [{"value": "x" * 4096}]}, id="observation-data"),
+        pytest.param(
+            {"items": [{"icao": "A"}, {"icao": "B" * 2048}], "key_field": "icao"},
+            id="combined-observation-and-key-after-valid-item",
+        ),
+        pytest.param(
+            {"source": "s" * 2048, "note": "n" * 2048}, id="combined-run-and-note"
+        ),
+        pytest.param({"source": "s" * 4096}, id="import-metadata"),
     ],
 )
-def test_save_observations_refuses_values_query_cannot_read(
-    db: Path, field: str, kwargs: dict[str, Any]
+def test_save_observations_rolls_back_oversized_records(
+    db: Path, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
 ) -> None:
-    args: dict[str, Any] = {"source": "aetherlink", "kind": "aircraft", "items": []}
+    monkeypatch.setattr(mcp_server, "MAX_IMPORT_RECORD_BYTES", 4096)
+    args: dict[str, Any] = {
+        "source": "aetherlink",
+        "kind": "aircraft",
+        "items": [{"icao": "A"}],
+    }
     args |= kwargs
-    with pytest.raises(ToolError, match=f"^{field} is over"):
-        mcp_server.save_observations(
-            db,
-            args.pop("source"),
-            args.pop("kind"),
-            args.pop("items"),
-            **args,
-        )
-    runs = mcp_server.read_only_query(db, "SELECT COUNT(*) FROM runs")
-    assert runs["rows"] == [[1]]
+    with pytest.raises(ToolError, match="encoded import record exceeds the 4096-byte"):
+        mcp_server.save_observations(db, **args)
+    with closing(store.connect_read_only(db)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize(
@@ -421,6 +455,28 @@ def test_query_authorizer_denies_non_query_operations(action: int) -> None:
     with closing(sqlite3.connect(":memory:")) as conn:
         authorize = mcp_server.query_authorizer(conn)
     assert authorize(action, None, None, "main", None) == sqlite3.SQLITE_DENY
+
+
+@pytest.mark.parametrize(
+    ("version", "text_aggregate_decision"),
+    [((3, 54, 0), sqlite3.SQLITE_DENY), ((3, 55, 0), sqlite3.SQLITE_OK)],
+)
+def test_query_authorizer_gates_json_aggregates(
+    monkeypatch: pytest.MonkeyPatch,
+    version: tuple[int, int, int],
+    text_aggregate_decision: int,
+) -> None:
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", version)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        authorize = mcp_server.query_authorizer(conn)
+    for name in ("json_group_array", "json_group_object"):
+        assert authorize(sqlite3.SQLITE_FUNCTION, None, name, None, None) == (
+            text_aggregate_decision
+        )
+    for name in ("jsonb_group_array", "jsonb_group_object"):
+        assert authorize(sqlite3.SQLITE_FUNCTION, None, name, None, None) == (
+            sqlite3.SQLITE_DENY
+        )
 
 
 def test_query_authorizer_allows_only_survey_reads() -> None:
