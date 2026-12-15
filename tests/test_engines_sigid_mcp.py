@@ -377,7 +377,7 @@ def test_query_builds_values_just_under_the_cap(db: Path) -> None:
 
 
 def test_import_near_record_limit_can_be_sorted_and_deduplicated(db: Path) -> None:
-    item = {"key": "sample", "value": "x" * (mcp_server.MAX_IMPORT_RECORD_BYTES - 128)}
+    item = {"key": "sample", "value": "x" * (store.MAX_IMPORT_RECORD_BYTES - 128)}
     mcp_server.save_observations(db, "s", "k", [item], key_field="key")
 
     ordered = mcp_server.read_only_query(db, "SELECT * FROM observations ORDER BY ts")
@@ -632,7 +632,7 @@ def test_query_rejects_first_row_over_byte_budget(
 def test_save_observations_rolls_back_oversized_records(
     db: Path, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
 ) -> None:
-    monkeypatch.setattr(mcp_server, "MAX_IMPORT_RECORD_BYTES", 4096)
+    monkeypatch.setattr(store, "MAX_IMPORT_RECORD_BYTES", 4096)
     args: dict[str, Any] = {
         "source": "aetherlink",
         "kind": "aircraft",
@@ -859,6 +859,9 @@ def test_server_exposes_expected_tools(db: Path, tmp_path: Path) -> None:
         "update_sigidwiki",
         "capture_ism",
         "capture_sweep",
+        "capture_survey",
+        "capture_iq",
+        "capture_adsb",
     }
 
 

@@ -115,17 +115,20 @@ def build_command(
     return cmd
 
 
-def capture(
+def capture(  # noqa: PLR0913 - capture settings, event sink and run linkage
     conn: sqlite3.Connection,
     settings: IsmSettings,
     raw_dir: Path,
     on_event: Callable[[IsmEvent], None] | None = None,
     *,
     control: CaptureProcess | None = None,
+    parent_id: int | None = None,
 ) -> IsmResult:
     """Run rtl_433 for ``settings.seconds`` and store every decoded packet."""
     control = control if control is not None else CaptureProcess()
-    run_id = store.start_run(conn, "ism", asdict(settings))
+    if parent_id is not None:
+        store.require_run(conn, parent_id, "survey", "sweep")
+    run_id = store.start_run(conn, "ism", asdict(settings), parent_id=parent_id)
     result = IsmResult(run_id=run_id, status="ok")
     try:
         control.check_cancelled()

@@ -23,10 +23,11 @@ import math
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from statistics import median
 from typing import TYPE_CHECKING
 
 from sdr_sweeper import bands, store
-from sdr_sweeper.models import Bin, Signal
+from sdr_sweeper.models import Bin, Signal, SweepWindow
 from sdr_sweeper.tools import (
     CaptureCancelledError,
     CaptureProcess,
@@ -36,12 +37,14 @@ from sdr_sweeper.tools import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator, Sequence
+    from datetime import tzinfo
     from pathlib import Path
 
 CSV_FIXED_FIELDS = 6  # date, time, Hz low, Hz high, Hz step, samples
 ENGINES = ("soapy_power", "rtl_power")
 CSV_MIN_BINS = 2
+RTL_POWER_ROUNDING_BINS = 0.25
 
 
 class SweepSettingsError(ValueError):
@@ -83,43 +86,122 @@ class SweepResult:
     note: str | None = None
 
 
-def _csv_timestamp(date: str, time: str, engine: str) -> str:
+def _csv_timestamp(date: str, time: str, engine: str, zone: tzinfo | None) -> str:
     stamp = datetime.fromisoformat(f"{date}T{time}")
     if stamp.tzinfo is None and engine == "soapy_power":
         stamp = stamp.replace(tzinfo=UTC)
+    elif stamp.tzinfo is None and zone is not None:
+        stamp = stamp.replace(tzinfo=zone)
     stamp = stamp.astimezone(UTC)
     return stamp.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def parse_csv(lines: Iterable[str], *, engine: str = "rtl_power") -> list[Bin]:
-    """Parse rtl_power CSV rows into bins, averaging bins that hops overlap."""
-    acc: dict[int, list[float]] = {}
-    stamp: dict[int, str] = {}
+@dataclass(frozen=True, slots=True)
+class _Hop:
+    ts: str
+    low: float
+    step: float
+    samples: list[str]
+
+
+def _hops(
+    lines: Iterable[str], engine: str, zone: tzinfo | None = None
+) -> Iterator[_Hop]:
     for line in lines:
         parts = [p.strip() for p in line.split(",")]
         if len(parts) <= CSV_FIXED_FIELDS:
             continue
         try:
-            ts = _csv_timestamp(parts[0], parts[1], engine)
-            low, step = float(parts[2]), float(parts[4])
+            ts = _csv_timestamp(parts[0], parts[1], engine, zone)
+            low, high, step = (float(parts[i]) for i in (2, 3, 4))
         except ValueError:
             continue
         if not math.isfinite(low + (len(parts) - CSV_FIXED_FIELDS) * step) or step <= 0:
             continue
-        for i, cell in enumerate(parts[CSV_FIXED_FIELDS:]):
+        samples = parts[CSV_FIXED_FIELDS:]
+        declared = (high - low) / step
+        # rtl_power prints the last value twice in FFT mode. Match the header
+        # geometry and the repeated value before dropping the extra column.
+        if (
+            engine == "rtl_power"
+            and len(samples) > CSV_MIN_BINS
+            and math.isfinite(declared)
+            and abs(declared - (len(samples) - 1)) < RTL_POWER_ROUNDING_BINS
+            and samples[-1] == samples[-2]
+        ):
+            samples.pop()
+        yield _Hop(ts, low, step, samples)
+
+
+def _merge_bins(hops: Iterable[_Hop]) -> list[Bin]:
+    acc: dict[int, tuple[float, int, str]] = {}
+    for hop in hops:
+        for i, cell in enumerate(hop.samples):
             try:
                 power = float(cell)
             except ValueError:
                 continue
             if not math.isfinite(power):
                 continue
-            freq = round(low + i * step)
-            acc.setdefault(freq, []).append(power)
-            stamp.setdefault(freq, ts)
+            freq = round(hop.low + i * hop.step)
+            total, count, stamp = acc.get(freq, (0.0, 0, hop.ts))
+            acc[freq] = (total + power, count + 1, stamp)
     return [
-        Bin(ts=stamp[f], freq_hz=f, power_db=sum(v) / len(v))
-        for f, v in sorted(acc.items())
+        Bin(ts=stamp, freq_hz=freq, power_db=total / count)
+        for freq, (total, count, stamp) in sorted(acc.items())
     ]
+
+
+def parse_csv(lines: Iterable[str], *, engine: str = "rtl_power") -> list[Bin]:
+    """Parse one pass, averaging bins that overlap between tuning hops."""
+    return _merge_bins(_hops(lines, engine))
+
+
+def _window(hops: list[_Hop]) -> SweepWindow:
+    bins = _merge_bins(hops)
+    spacing = median(hop.step for hop in hops)
+    coverage: list[tuple[int, int]] = []
+    if bins:
+        start = previous = bins[0].freq_hz
+        for entry in bins[1:]:
+            if entry.freq_hz - previous > spacing + 2:
+                coverage.append(
+                    (round(start - spacing / 2), round(previous + spacing / 2))
+                )
+                start = entry.freq_hz
+            previous = entry.freq_hz
+        coverage.append((round(start - spacing / 2), round(previous + spacing / 2)))
+    return SweepWindow(
+        min(hop.ts for hop in hops),
+        max(hop.ts for hop in hops),
+        spacing,
+        len(hops),
+        tuple(coverage),
+        tuple(bins),
+    )
+
+
+def parse_windows(
+    lines: Iterable[str],
+    *,
+    engine: str,
+    zone: tzinfo | None = None,
+    repeated: bool = True,
+) -> Iterator[SweepWindow]:
+    """Yield each pass, keeping overlap averages inside that pass."""
+    pending: list[_Hop] = []
+    for hop in _hops(lines, engine, zone):
+        if repeated and pending:
+            previous = pending[-1]
+            if hop.low < previous.low or (
+                hop.ts != previous.ts
+                and (engine == "rtl_power" or hop.low == previous.low)
+            ):
+                yield _window(pending)
+                pending = []
+        pending.append(hop)
+    if pending:
+        yield _window(pending)
 
 
 def _percentile(values: list[float], fraction: float) -> float:
@@ -127,7 +209,7 @@ def _percentile(values: list[float], fraction: float) -> float:
     return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))]
 
 
-def noise_floor(bins: list[Bin], detect: DetectSettings) -> list[float]:
+def noise_floor(bins: Sequence[Bin], detect: DetectSettings) -> list[float]:
     """Estimate the noise floor under each bin from its neighborhood."""
     freqs = [b.freq_hz for b in bins]
     half = detect.window_hz / 2
@@ -159,7 +241,12 @@ def _to_signal(group: list[tuple[Bin, float]]) -> Signal:
     )
 
 
-def find_signals(bins: list[Bin], detect: DetectSettings | None = None) -> list[Signal]:
+def find_signals(
+    bins: Sequence[Bin],
+    detect: DetectSettings | None = None,
+    *,
+    bin_hz: float | None = None,
+) -> list[Signal]:
     """Group bins that stand above the local floor into signals."""
     detect = detect or DetectSettings()
     if not bins:
@@ -168,7 +255,12 @@ def find_signals(bins: list[Bin], detect: DetectSettings | None = None) -> list[
     signals: list[Signal] = []
     group: list[tuple[Bin, float]] = []
     gap = 0
+    previous = bins[0].freq_hz
     for b, floor in zip(bins, floors, strict=True):
+        if group and bin_hz is not None and b.freq_hz - previous > bin_hz + 2:
+            signals.append(_to_signal(group))
+            group, gap = [], 0
+        previous = b.freq_hz
         if b.power_db - floor >= detect.threshold_db:
             group.append((b, floor))
             gap = 0
@@ -263,18 +355,21 @@ def build_command(program: str, settings: SweepSettings, out_csv: Path) -> list[
     ]
 
 
-def capture(
+def capture(  # noqa: PLR0913 - capture settings, destination and run linkage
     conn: sqlite3.Connection,
     settings: SweepSettings,
     raw_dir: Path,
     detect: DetectSettings | None = None,
     *,
     control: CaptureProcess | None = None,
+    parent_id: int | None = None,
+    verification: bool = False,
 ) -> SweepResult:
     """Run one pass, then store its bins and detected signals."""
     validate_settings(settings)
     control = control if control is not None else CaptureProcess()
-    run_id = store.start_run(conn, "sweep", asdict(settings))
+    params = {**asdict(settings), "verification": verification}
+    run_id = store.start_run(conn, "sweep", params, parent_id=parent_id)
     try:
         control.check_cancelled()
         program = find_tool(settings.engine)
@@ -291,19 +386,22 @@ def capture(
             ):
                 returncode = proc.wait()
             control.check_cancelled()
-            bins = (
-                parse_csv(out_csv.read_text().splitlines(), engine=settings.engine)
-                if returncode == 0 and out_csv.exists()
-                else []
-            )
-            if bins:
-                signals = tuple(find_signals(bins, detect))
+            window = None
+            if returncode == 0 and out_csv.exists():
+                with out_csv.open() as source:
+                    window = next(
+                        parse_windows(source, engine=settings.engine, repeated=False),
+                        None,
+                    )
+            if window is not None and window.bins:
+                signals = tuple(find_signals(window.bins, detect, bin_hz=window.bin_hz))
                 with conn:
-                    store.add_bins(conn, run_id, bins, commit=False)
-                    store.add_signals(conn, run_id, signals, commit=False)
+                    store.add_window(conn, run_id, 1, window, signals)
                     control.check_cancelled()
+                    params["artifact"] = str(out_csv.resolve())
+                    store.update_run_params(conn, run_id, params)
                     store.finish_run(conn, run_id, "ok", commit=False)
-                return SweepResult(run_id, "ok", len(bins), signals)
+                return SweepResult(run_id, "ok", len(window.bins), signals)
             tail = log_summary(log_path)
             note = f"{settings.engine} exited {returncode} with no bins: {tail}"
     except CaptureCancelledError, KeyboardInterrupt:

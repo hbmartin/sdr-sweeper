@@ -58,6 +58,9 @@ def test_stdio_upgrades_legacy_survey_before_first_query(tmp_path: Path) -> None
                     "update_sigidwiki",
                     "capture_ism",
                     "capture_sweep",
+                    "capture_survey",
+                    "capture_iq",
+                    "capture_adsb",
                 }
                 blob = await session.call_tool(
                     "query", {"sql": "SELECT X'80FF' AS sample"}
@@ -78,6 +81,7 @@ def test_stdio_upgrades_legacy_survey_before_first_query(tmp_path: Path) -> None
                         "source": "survey",
                         "kind": "aircraft",
                         "key_field": "icao",
+                        "capture_run_id": 1,
                         "items": [{"icao": "A1B2C3"}],
                     },
                 )
@@ -91,6 +95,15 @@ def test_stdio_upgrades_legacy_survey_before_first_query(tmp_path: Path) -> None
                 assert json.loads(result.structuredContent["rows"][0][0]) == {
                     "icao": "A1B2C3"
                 }
+                scoped = await session.call_tool(
+                    "report", {"run_id": 1, "all_signals": True, "format": "json"}
+                )
+                assert not scoped.isError
+                (content,) = scoped.content
+                assert isinstance(content, TextContent)
+                data = json.loads(content.text)
+                assert data["windows"][0]["legacy"]
+                assert data["observations"][0]["capture_run_id"] == 1
 
     asyncio.run(exercise())
 
