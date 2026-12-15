@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -206,6 +208,87 @@ def test_iq_records_artifact_length_and_status(
     artifact = Path(run["params"]["artifact"])
     assert artifact.read_bytes() == bytes(samples)
     assert artifact.name == ("iq-2.cu8" if samples == 8 else "iq-2.partial.cu8")
+
+
+# Mirrors osmocom rtl_sdr.c: a count that reaches exactly zero means "no limit".
+BUGGY_RTL_SDR = """\
+import sys, time
+from pathlib import Path
+args = sys.argv[1:]
+Path(args[-1]).with_suffix(".argv").write_text(" ".join(args))
+left = 2 * int(args[args.index("-n") + 1])
+block = 262144
+with open(args[-1], "ab") as out:
+    while True:
+        if 0 < left < block:
+            out.write(bytes(left))
+            break
+        out.write(bytes(block))
+        out.flush()
+        if left > 0:
+            left -= block
+        if left == 0:
+            time.sleep(0.01)
+"""
+
+
+def test_iq_requests_an_extra_sample_when_rtl_sdr_would_not_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = _program(tmp_path, "rtl_sdr", BUGGY_RTL_SDR)
+    monkeypatch.setattr(followup, "find_tool", lambda _name: executable)
+    monkeypatch.setattr(followup, "IQ_STOP_MARGIN_S", 5)
+    with closing(store.connect(":memory:")) as conn:
+        result = followup.capture_iq(
+            conn, tmp_path / "raw", followup.IQSettings(929_612_500, 1, 131_072)
+        )
+    assert (result["status"], result["note"]) == ("ok", None)
+    assert result["bytes"] == 262_144
+    argv = (tmp_path / "raw" / "iq-1.partial.argv").read_text().split()
+    assert argv[argv.index("-n") + 1] == "131073"
+    assert Path(result["artifact"]).name == "iq-1.cu8"
+
+
+def test_iq_stops_rtl_sdr_that_runs_past_its_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = _program(tmp_path, "rtl_sdr", "import time\ntime.sleep(60)\n")
+    monkeypatch.setattr(followup, "find_tool", lambda _name: executable)
+    monkeypatch.setattr(followup, "IQ_STOP_MARGIN_S", 0)
+    started = time.monotonic()
+    with closing(store.connect(":memory:")) as conn:
+        result = followup.capture_iq(
+            conn, tmp_path, followup.IQSettings(929_612_500, 1, 4)
+        )
+    assert time.monotonic() - started < 10
+    assert result["status"] == "failed"
+    assert result["note"] == "rtl_sdr did not stop after 1 s"
+    assert Path(result["artifact"]).name == "iq-1.partial.cu8"
+
+
+def test_iq_publishes_on_filesystems_without_hard_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = _program(
+        tmp_path,
+        "rtl_sdr",
+        "import sys\nfrom pathlib import Path\n"
+        "Path(sys.argv[-1]).write_bytes(bytes(8))\n",
+    )
+    monkeypatch.setattr(followup, "find_tool", lambda _name: executable)
+
+    def no_links(*_args: object) -> None:
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(followup.os, "link", no_links)
+    with closing(store.connect(":memory:")) as conn:
+        result = followup.capture_iq(
+            conn, tmp_path, followup.IQSettings(929_612_500, 1, 4)
+        )
+    assert result["status"] == "ok"
+    assert Path(result["artifact"]) == tmp_path.resolve() / "iq-1.cu8"
+    assert Path(result["artifact"]).read_bytes() == bytes(8)
+    assert not (tmp_path / "iq-1.partial.cu8").exists()
 
 
 def test_followup_report_links_adsb_weather_and_external_evidence(
