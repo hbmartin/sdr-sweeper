@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import sys
 from contextlib import closing
@@ -15,6 +16,7 @@ import anyio
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.types import TextContent
 
 from sdr_sweeper import mcp_server, store
 
@@ -82,12 +84,53 @@ def test_stdio_upgrades_legacy_survey_before_first_query(tmp_path: Path) -> None
                 assert not saved.isError
                 assert saved.structuredContent == {"run_id": 2, "saved": 1}
                 result = await session.call_tool(
-                    "query",
-                    {"sql": "SELECT data ->> 'icao' AS icao FROM observations"},
+                    "query", {"sql": "SELECT data FROM observations"}
                 )
                 assert not result.isError
                 assert result.structuredContent is not None
-                assert result.structuredContent["rows"] == [["A1B2C3"]]
+                assert json.loads(result.structuredContent["rows"][0][0]) == {
+                    "icao": "A1B2C3"
+                }
+
+    asyncio.run(exercise())
+
+
+def test_stdio_query_encodes_nonfinite_numbers(tmp_path: Path) -> None:
+    db = tmp_path / "survey.db"
+
+    def reject_constant(token: str) -> None:
+        pytest.fail(f"Non-JSON numeric constant in query response: {token}")
+
+    async def exercise() -> None:
+        launch = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "sdr_sweeper.cli", "--db", str(db), "mcp"],
+        )
+        with anyio.fail_after(10):
+            async with (
+                stdio_client(launch) as (reader, writer),
+                ClientSession(reader, writer) as session,
+            ):
+                await session.initialize()
+                result = await session.call_tool(
+                    "query", {"sql": "SELECT 1e999, -1e999, 1.25, NULL"}
+                )
+                assert not result.isError
+                assert result.structuredContent is not None
+                assert result.structuredContent["rows"] == [
+                    [
+                        {"type": "float", "value": "Infinity"},
+                        {"type": "float", "value": "-Infinity"},
+                        1.25,
+                        None,
+                    ]
+                ]
+                (fallback,) = result.content
+                assert isinstance(fallback, TextContent)
+                assert (
+                    json.loads(fallback.text, parse_constant=reject_constant)
+                    == result.structuredContent
+                )
 
     asyncio.run(exercise())
 

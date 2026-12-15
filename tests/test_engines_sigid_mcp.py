@@ -340,14 +340,14 @@ def test_query_reports_deadline(db: Path, monkeypatch: pytest.MonkeyPatch) -> No
     "action", [sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_PRAGMA, sqlite3.SQLITE_UPDATE]
 )
 def test_query_authorizer_denies_non_query_operations(action: int) -> None:
-    assert (
-        mcp_server.authorize_query(action, None, None, "main", None)
-        == sqlite3.SQLITE_DENY
-    )
+    with closing(sqlite3.connect(":memory:")) as conn:
+        authorize = mcp_server.query_authorizer(conn)
+    assert authorize(action, None, None, "main", None) == sqlite3.SQLITE_DENY
 
 
 def test_query_authorizer_allows_only_survey_reads() -> None:
-    authorize = mcp_server.authorize_query
+    with closing(sqlite3.connect(":memory:")) as conn:
+        authorize = mcp_server.query_authorizer(conn)
     assert (
         authorize(sqlite3.SQLITE_READ, "runs", "id", "main", None) == sqlite3.SQLITE_OK
     )
@@ -373,22 +373,105 @@ def test_query_authorizer_allows_only_survey_reads() -> None:
     )
 
 
-def test_query_allows_math_random_and_json_table_functions(db: Path) -> None:
+def test_query_authorizer_excludes_shadowed_json_table_functions() -> None:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE Json_Each (value TEXT)")
+        conn.execute("CREATE VIEW JSONB_TREE AS SELECT 1 AS value")
+        authorize = mcp_server.query_authorizer(conn)
+    assert (
+        authorize(sqlite3.SQLITE_READ, "Json_Each", "value", "main", None)
+        == sqlite3.SQLITE_DENY
+    )
+    assert (
+        authorize(sqlite3.SQLITE_READ, "JSONB_TREE", "", None, None)
+        == sqlite3.SQLITE_DENY
+    )
+    assert (
+        authorize(sqlite3.SQLITE_READ, "json_tree", "value", "main", None)
+        == sqlite3.SQLITE_OK
+    )
+
+
+def _require_sqlite_query(sql: str) -> None:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        try:
+            conn.execute(sql).fetchone()
+        except sqlite3.OperationalError as exc:
+            if str(exc).startswith(("no such function:", "no such table:")):
+                pytest.skip(
+                    f"SQLite {sqlite3.sqlite_version} capability unavailable: {exc}"
+                )
+            raise
+
+
+def test_query_allows_random_and_sqlite_version(db: Path) -> None:
     mcp_server.save_observations(
         db, "aetherlink", "aircraft", [{"icao": "A1B2C3", "altitude_ft": 35000}]
     )
-    math_row = mcp_server.read_only_query(
-        db, "SELECT floor(1.5), pow(10, 2), log10(100), sqrt(4), sqlite_version()"
-    )["rows"][0]
-    assert math_row[:4] == [1.0, 100.0, 2.0, 2.0]
-    shuffled = mcp_server.read_only_query(db, "SELECT id FROM runs ORDER BY random()")
-    assert sorted(r[0] for r in shuffled["rows"]) == [1, 2]
+    shuffled = mcp_server.read_only_query(
+        db, "SELECT id, sqlite_version() FROM runs ORDER BY random()"
+    )
+    assert sorted(shuffled["rows"]) == [
+        [1, sqlite3.sqlite_version],
+        [2, sqlite3.sqlite_version],
+    ]
+
+
+def test_query_allows_math_functions(db: Path) -> None:
+    _require_sqlite_query("SELECT floor(1.5)")
+    math_rows = mcp_server.read_only_query(
+        db, "SELECT floor(1.5), pow(10, 2), log10(100), sqrt(4)"
+    )["rows"]
+    assert math_rows[0] == pytest.approx([1.0, 100.0, 2.0, 2.0])
+
+
+@pytest.mark.skipif(
+    sqlite3.sqlite_version_info < (3, 38, 0),
+    reason="JSON operators require SQLite 3.38",
+)
+def test_query_allows_json_scalar_extraction(db: Path) -> None:
+    _require_sqlite_query("SELECT '{}' ->> 'key'")
+    mcp_server.save_observations(db, "survey", "aircraft", [{"icao": "A1B2C3"}])
+    result = mcp_server.read_only_query(db, "SELECT data ->> 'icao' FROM observations")
+    assert result["rows"] == [["A1B2C3"]]
+
+
+@pytest.mark.skipif(
+    sqlite3.sqlite_version_info < (3, 41, 0),
+    reason="The query authorizer requires SQLite 3.41 for JSON table functions",
+)
+def test_query_allows_text_json_table_functions(db: Path) -> None:
+    _require_sqlite_query("SELECT 1 FROM json_each('[]'), json_tree('[]')")
+    mcp_server.save_observations(
+        db, "aetherlink", "aircraft", [{"icao": "A1B2C3", "altitude_ft": 35000}]
+    )
     keys = mcp_server.read_only_query(
         db,
         "SELECT j.key FROM observations, json_each(observations.data) AS j"
         " ORDER BY j.key",
     )
     assert keys["rows"] == [["altitude_ft"], ["icao"]]
+    tree = mcp_server.read_only_query(
+        db,
+        """SELECT fullkey, atom FROM json_tree('{"radio":{"count":2}}')
+        WHERE type = 'integer'""",
+    )
+    assert tree["rows"] == [["$.radio.count", 2]]
+
+
+@pytest.mark.skipif(
+    sqlite3.sqlite_version_info < (3, 51, 0),
+    reason="JSONB table functions require SQLite 3.51",
+)
+def test_query_allows_jsonb_table_functions(db: Path) -> None:
+    _require_sqlite_query("SELECT 1 FROM jsonb_each('[]'), jsonb_tree('[]')")
+    binary = mcp_server.read_only_query(db, "SELECT value FROM jsonb_each('[{}]')")[
+        "rows"
+    ][0][0]
+    assert binary["type"] == "blob"
+    assert binary["base64"]
+    tree = mcp_server.read_only_query(db, "SELECT count(*) FROM jsonb_tree('[[1]]')")
+    assert tree["rows"] == [[3]]
 
 
 def test_saved_observations_show_up_in_report(db: Path) -> None:

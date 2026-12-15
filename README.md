@@ -141,7 +141,7 @@ sqlite3 data/sdr.db "SELECT * FROM devices ORDER BY packets DESC"
   - Choose `--engine rtl_power` for coarse bins that leave Soapy fewer than two bins per hop. Check `rtl_power` output for banding at hop edges.
   - New captures store both engines' timestamps in UTC. Soapy emits UTC, and `rtl_power` emits local time.
 - `identify` and `report` add candidates from the [Signal Identification Wiki](https://www.sigidwiki.com). Nearby listed frequencies rank first, followed by range-only matches in order of increasing width. Reports link to the original pages and show how each candidate matched.
-  - Known limitation: many wiki entries list only a band's two edges, such as 2400 and 2485 MHz for Bluetooth. Those match only near the edges, not inside the band. POCSAG is never suggested, because its listed 25 and 932 MHz are the outer bounds of several paging allocations.
+  - Some wiki entries list only band edges, such as 2400 and 2485 MHz for Bluetooth. A narrow observation far from either edge can be missed. A wider observation can bring an edge within matching tolerance. The wiki entry titled `POCSAG` is skipped because its 25 and 932 MHz values are the outer bounds of several paging allocations.
 - `sigid-update` saves the generated `sigidwiki.json` cache beside the database selected by `--db` or `SDR_SWEEPER_DB`. Git ignores the cache. Run `sigid-update` again if upgrading from the original cache format. A failed refresh preserves the last complete cache.
 - Band tags and wiki candidates are hints, not identifications.
 - Raw CSVs and tool logs go to `raw/` next to the database.
@@ -165,4 +165,6 @@ claude mcp add sdr-sweeper -s local -- uv run --directory "$PWD" sdr-sweeper --d
 
 [AetherLink](https://github.com/N-Erickson/AetherLink-SDR-MCP) drives the radio live but keeps nothing. `record_observations` is how its aircraft, ships, pagers and ISM devices join the same history as everything else.
 
-`query` supports survey tables, views, and SQL schema metadata. Binary cells use `{"type":"blob","base64":"…"}`. The server upgrades pre-observations databases when it starts.
+`query` supports survey tables, views, and SQL schema metadata. Binary cells use `{"type":"blob","base64":"…"}`. Non-finite numbers use `{"type":"float","value":"Infinity"}`, with `"-Infinity"` and `"NaN"` for the other values. SQL `NULL` is returned as JSON `null`. The server upgrades pre-observations databases when it starts.
+
+Analytic functions depend on the SQLite library linked to Python. Math functions require `SQLITE_ENABLE_MATH_FUNCTIONS`. MCP queries using `json_each` or `json_tree` require SQLite 3.41 or later with JSON support. `jsonb_each` and `jsonb_tree` require SQLite 3.51 or later with JSON support. The server can start and run basic queries without these optional features.
