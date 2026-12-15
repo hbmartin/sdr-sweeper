@@ -386,6 +386,45 @@ def test_query_caps_result_columns(db: Path) -> None:
         mcp_server.read_only_query(db, f"SELECT {columns}")
 
 
+def _call(function: str, argument: str, count: int) -> str:
+    return f"{function}({', '.join([argument] * count)})"
+
+
+@pytest.mark.parametrize(
+    "function", ["coalesce", "concat", "json_array", "jsonb_array", "printf"]
+)
+def test_query_caps_function_arguments(db: Path, function: str) -> None:
+    with pytest.raises(ToolError, match="at most 16 arguments per function call"):
+        mcp_server.read_only_query(db, f"SELECT {_call(function, "'x'", 17)}")
+
+
+def test_query_allows_function_arguments_up_to_cap(db: Path) -> None:
+    result = mcp_server.read_only_query(db, f"SELECT {_call('coalesce', "'x'", 16)}")
+    assert result["rows"] == [["x"]]
+
+
+@pytest.mark.parametrize(
+    "schema_sql",
+    [
+        f"CREATE VIEW auxiliary_view AS SELECT {_call('coalesce', '1', 17)}",
+        f"CREATE INDEX auxiliary_index ON runs ({_call('coalesce', 'id', 17)})",
+    ],
+    ids=["view", "expression-index"],
+)
+def test_query_accepts_existing_schema_with_wider_function_calls(
+    db: Path, schema_sql: str
+) -> None:
+    with closing(store.connect(db)) as conn:
+        conn.execute(schema_sql)
+        conn.commit()
+
+    result = mcp_server.read_only_query(db, "SELECT kind FROM runs")
+    assert result["rows"] == [["sweep"]]
+
+    with pytest.raises(ToolError, match="at most 16 arguments per function call"):
+        mcp_server.read_only_query(db, f"SELECT {_call('coalesce', "'x'", 17)}")
+
+
 @pytest.mark.parametrize(
     ("budget", "row_count", "truncated"), [(4, 1, True), (8, 2, False)]
 )

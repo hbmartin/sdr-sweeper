@@ -41,5 +41,5 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Preserve UTC timestamps from Soapy sweeps across host timezones.
 - Restrict MCP queries to survey reads, run blocking tools in workers, and upgrade older stores at startup.
 - Commit observation imports atomically and release the receiver when a capture is interrupted.
-- Limit MCP queries to 1 MiB per SQLite value or encoded record, 100 result columns, and 16 MiB of UTF-8 text and raw blobs before JSON encoding. Disable binary JSON aggregates and require SQLite 3.55 or newer for text JSON aggregates.
+- Limit MCP queries to 1 MiB per SQLite value or encoded record, 100 result columns, 16 arguments per function call, and 16 MiB of UTF-8 text and raw blobs before JSON encoding. Disable binary JSON aggregates and require SQLite 3.55 or newer for text JSON aggregates.
 - Reject observation imports atomically when an encoded observation or run record exceeds the import limit, accounting for metadata and notes.
