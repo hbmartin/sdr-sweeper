@@ -153,7 +153,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
         print(
             json.dumps(data, indent=2)
             if args.format == "json"
-            else report.render_capture(data)
+            else report.render_capture(data, sigid.load(_sigid_cache(args)))
         )
     return 0
 
@@ -397,7 +397,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=_cmd_record_observations)
 
     p = sub.add_parser("report", help="summarize everything captured so far")
-    p.add_argument("--top", type=int, default=25, help="rows per table")
+    p.add_argument(
+        "--top",
+        type=int,
+        default=25,
+        help="rows per table, including signals and linked observations",
+    )
     p.add_argument(
         "--run-id",
         type=_positive_int,
@@ -406,7 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--all-signals",
         action="store_true",
-        help="include every signal in the selected run",
+        help="include every signal and linked observation in the selected run",
     )
     p.add_argument("--format", choices=("text", "json"), default="text")
     p.set_defaults(func=_cmd_report)

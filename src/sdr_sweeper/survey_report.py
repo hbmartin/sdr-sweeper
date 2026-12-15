@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 from statistics import median
 from typing import TYPE_CHECKING, Any
@@ -113,16 +114,19 @@ def _clusters(
                 min(detection["high_hz"], anchor["high_hz"]) + margin
             ):
                 choices.append(cluster)
-        if choices:
-            best = min(
-                choices,
-                key=lambda cluster: abs(
-                    cluster.anchor["peak_hz"] - detection["peak_hz"]
-                ),
-            )
-            best.detections.setdefault(window_id, detection)
-        else:
+        choices.sort(
+            key=lambda cluster: abs(cluster.anchor["peak_hz"] - detection["peak_hz"])
+        )
+        # A window holds at most one detection per cluster. A second carrier
+        # from the same window belongs to the next match or a cluster of its own.
+        target = next(
+            (cluster for cluster in choices if window_id not in cluster.detections),
+            None,
+        )
+        if target is None:
             clusters.append(_Cluster(detection, {window_id: detection}))
+        else:
+            target.detections[window_id] = detection
     return clusters
 
 
@@ -160,7 +164,11 @@ def _activity(cluster: _Cluster, windows: dict[int, dict[str, Any]]) -> dict[str
     }
 
 
-def _observations(conn: sqlite3.Connection, run_id: int) -> list[dict[str, Any]]:
+def _observations(
+    conn: sqlite3.Connection, run_id: int, limit: int | None
+) -> tuple[list[dict[str, Any]], int]:
+    """Return up to ``limit`` linked findings, saved ones first, and the total."""
+    cap = -1 if limit is None else limit  # SQLite reads LIMIT -1 as no limit
     rows = conn.execute(
         f"""
         {_RUNS_IN_SCOPE}
@@ -168,17 +176,17 @@ def _observations(conn: sqlite3.Connection, run_id: int) -> list[dict[str, Any]]
             CASE WHEN r.kind = 'import' THEN r.parent_id ELSE r.id END AS capture_run_id
         FROM observations o JOIN runs r ON r.id = o.run_id
         WHERE o.run_id IN (SELECT id FROM scope)
-        ORDER BY o.id
+        ORDER BY o.id LIMIT ?
         """,  # noqa: S608 - fixed query
-        (run_id,),
+        (run_id, cap),
     )
     observations = [{**dict(row), "data": json.loads(row["data"])} for row in rows]
     weather = conn.execute(
         f"""{_RUNS_IN_SCOPE}
         SELECT run_id, ts, model, device_id, freq_mhz, raw FROM ism_events
-        WHERE run_id IN (SELECT id FROM scope) ORDER BY id
+        WHERE run_id IN (SELECT id FROM scope) ORDER BY id LIMIT ?
         """,  # noqa: S608 - fixed query
-        (run_id,),
+        (run_id, -1 if limit is None else max(0, limit - len(observations))),
     )
     for row in weather:
         data = json.loads(row["raw"])
@@ -195,7 +203,16 @@ def _observations(conn: sqlite3.Connection, run_id: int) -> list[dict[str, Any]]
                 "data": {**data, "summary": row["model"], "evidence": "decoded packet"},
             }
         )
-    return observations
+    total = conn.execute(
+        f"""{_RUNS_IN_SCOPE}
+        SELECT (SELECT COUNT(*) FROM observations
+                WHERE run_id IN (SELECT id FROM scope))
+             + (SELECT COUNT(*) FROM ism_events
+                WHERE run_id IN (SELECT id FROM scope))
+        """,  # noqa: S608 - fixed query
+        (run_id,),
+    ).fetchone()[0]
+    return observations, total
 
 
 def latest_run(conn: sqlite3.Connection) -> int:
@@ -223,6 +240,9 @@ def build(conn: sqlite3.Connection, run_id: int, top: int | None) -> dict[str, A
         raise ValueError(msg)
     windows, detections = _windows(conn, runs)
     groups = _clusters(windows, detections)
+    limit = top if top is None or top >= 0 else None
+    observations, total_observations = _observations(conn, run_id, limit)
+    bands = Counter(cluster.anchor["band"] for cluster in groups)
     return {
         "run_id": run_id,
         "kind": runs[0]["kind"],
@@ -231,9 +251,10 @@ def build(conn: sqlite3.Connection, run_id: int, top: int | None) -> dict[str, A
         "runs": [{**dict(row), "params": json.loads(row["params"])} for row in runs],
         "windows": list(windows.values()),
         "total_signals": len(groups),
-        "signals": [
-            _activity(cluster, windows)
-            for cluster in groups[: top if top is None or top >= 0 else None]
+        "signals": [_activity(cluster, windows) for cluster in groups[:limit]],
+        "signals_per_band": [
+            {"band": band, "signals": count} for band, count in bands.most_common()
         ],
-        "observations": _observations(conn, run_id),
+        "observations": observations,
+        "total_observations": total_observations,
     }

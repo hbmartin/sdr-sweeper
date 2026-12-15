@@ -446,7 +446,11 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
         all_signals: bool = False,
         format: Literal["text", "json"] = "text",  # noqa: A002 - matches the CLI option
     ) -> str:
-        """Summarize the store, or show window activity and findings for a run."""
+        """Summarize the store, or show window activity and findings for a run.
+
+        ``top`` caps both the signals and the linked observations listed for a
+        run. ``all_signals`` lifts both caps.
+        """
 
         def render() -> str:
             with closing(store.connect_read_only(db)) as conn:
@@ -460,7 +464,7 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
                     return (
                         json.dumps(data)
                         if format == "json"
-                        else report.render_capture(data)
+                        else report.render_capture(data, sigid.load(sigid_cache))
                     )
                 return report.render(
                     conn,

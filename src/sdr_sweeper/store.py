@@ -24,6 +24,10 @@ if TYPE_CHECKING:
 DEFAULT_DB = Path("data/sdr.db")
 BUSY_TIMEOUT_S = 30.0
 MAX_IMPORT_RECORD_BYTES = (1 << 20) - 1024
+# Indexes added by _migrate; a database holding all of them is up to date.
+_MIGRATION_INDEXES = frozenset(
+    {"runs_import_key", "sweep_bins_window_freq", "ism_events_run", "observations_run"}
+)
 _SCHEMA_OBJECTS = {
     "runs",
     "ism_events",
@@ -33,7 +37,7 @@ _SCHEMA_OBJECTS = {
     "observations",
     "observations_key",
     "sweep_windows",
-    "runs_import_key",
+    *_MIGRATION_INDEXES,
 }
 
 SCHEMA = """
@@ -166,9 +170,8 @@ def connect(path: Path | str = DEFAULT_DB) -> sqlite3.Connection:
 
 def _migrate(conn: sqlite3.Connection) -> None:
     """Add window and parent links without rewriting legacy captures."""
-    if conn.execute(
-        "SELECT 1 FROM sqlite_schema WHERE name = 'runs_import_key'"
-    ).fetchone():
+    present = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema")}
+    if present.issuperset(_MIGRATION_INDEXES):
         return
     columns = (
         ("runs", "parent_id", "INTEGER REFERENCES runs(id)"),
@@ -184,8 +187,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
         conn.execute("CREATE INDEX IF NOT EXISTS runs_parent ON runs(parent_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS signals_window ON signals(window_id)")
+        # Reports look up each signal's peak bin within its window.
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS sweep_bins_window ON sweep_bins(window_id)"
+            "CREATE INDEX IF NOT EXISTS sweep_bins_window_freq"
+            " ON sweep_bins(window_id, freq_hz)"
+        )
+        conn.execute("DROP INDEX IF EXISTS sweep_bins_window")
+        # Run reports read the decoded packets and observations of a scope.
+        conn.execute("CREATE INDEX IF NOT EXISTS ism_events_run ON ism_events(run_id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS observations_run ON observations(run_id)"
         )
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS runs_import_key ON runs(import_key)"

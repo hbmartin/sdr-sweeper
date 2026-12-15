@@ -145,7 +145,7 @@ sqlite3 data/sdr.db "SELECT * FROM devices ORDER BY packets DESC"
 - `sigid-update` saves the generated `sigidwiki.json` cache beside the database selected by `--db` or `SDR_SWEEPER_DB`. Git ignores the cache. Run `sigid-update` again if upgrading from the original cache format. A failed refresh preserves the last complete cache.
 - Band tags and wiki candidates are hints, not identifications.
 - Recordings and tool logs go to `raw/` next to the database.
-- Only one program can use the dongle at a time: stop AetherLink, SDR++ or GQRX before running these.
+- Only one program can use the dongle at a time: stop AetherLink, SDR++ or GQRX before running these. sdr-sweeper's own CLI and MCP captures share a lock in `~/.cache/sdr-sweeper`, so a second capture reports that the receiver is busy.
 
 ### Survey activity and follow-up captures
 
@@ -170,7 +170,7 @@ uv run sdr-sweeper capture-adsb --seconds 45 --survey-run-id 1
 uv run sdr-sweeper record-observations findings.json --source my-decoder --kind pager --capture-run-id 2
 ```
 
-I/Q recordings use interleaved unsigned 8-bit samples (`.cu8`). ADS-B captures retain the raw frames and count checksum-valid DF17/18 frames and distinct addresses. The survey report includes decoded `rtl_433` packets and linked external findings. For P25, DMR or FLEX, use an external decoder on the recording and import a JSON array of findings. Each finding can include `frequency_hz`, `protocol`, `summary`, `evidence` and `reference` fields.
+I/Q recordings use interleaved unsigned 8-bit samples (`.cu8`). ADS-B captures retain the raw frames and count checksum-valid DF17/18 frames and distinct addresses. The survey report includes decoded `rtl_433` packets and linked external findings, up to `--top` of them. `--all-signals` lists them all. For P25, DMR or FLEX, use an external decoder on the recording and import a JSON array of findings. Each finding can include `frequency_hz`, `protocol`, `summary`, `evidence` and `reference` fields.
 
 ## 5. Claude's view: the MCP server
 
