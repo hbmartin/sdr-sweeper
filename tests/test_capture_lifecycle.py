@@ -74,6 +74,11 @@ def test_incompatible_soapy_geometry_stops_before_recording_a_run(
 ) -> None:
     path = tmp_path / "untouched.db"
     assert sweep.validate_settings(sweep.SweepSettings()) == (240_000, 0.4)
+    # 4 bins: soapy crops 0.25 * 4 = 1, rounded up to 2 (one per edge), keeps 2.
+    assert sweep.validate_settings(sweep.SweepSettings(bin_hz=600_000)) == (
+        600_000,
+        0.5,
+    )
     assert (
         sweep.validate_settings(
             sweep.SweepSettings(bin_hz=cli.parse_hz(width), engine="rtl_power")

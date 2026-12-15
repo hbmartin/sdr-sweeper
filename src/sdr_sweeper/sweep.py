@@ -203,7 +203,9 @@ def validate_settings(settings: SweepSettings) -> tuple[float, float] | None:
         raise SweepSettingsError(msg)
 
     bins = math.ceil(settings.sample_rate / settings.bin_hz)
-    # Soapy rounds the number of cropped bins up to the next even count.
+    # Matches soapy_power: power.py's nearest_overlap rounds crop * bins up to an
+    # even count, then psd.py removes half of it from each edge. psd.py alone
+    # looks like round(crop * bins / 2) per edge, which is not the whole story.
     cropped = 2 * math.ceil(settings.crop * bins / 2)
     if bins - cropped < CSV_MIN_BINS:
         msg = (
