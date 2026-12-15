@@ -31,7 +31,10 @@ def validate_threshold(threshold_db: float) -> None:
         raise ValueError(msg)
 
 
-IMPORT_BATCH_SECONDS = 0.25  # longest the import holds the write lock at a time
+# Longest the import holds the write lock at a time. Each commit rewrites the
+# index pages it touched, so much shorter batches slow large imports, while
+# any SQLite client waits at least 5 s for a lock by default.
+IMPORT_BATCH_SECONDS = 1.0
 
 
 def import_sweep(  # noqa: PLR0913 - capture source and replay settings
