@@ -10,7 +10,6 @@ AetherLink (aircraft, ships, pagers, ISM devices) can be saved with
 
 from __future__ import annotations
 
-import json
 import math
 import sqlite3
 import time
@@ -31,10 +30,10 @@ if TYPE_CHECKING:
 
 MAX_ROWS = 1000
 QUERY_SECONDS = 10.0
-# One SQLite function call runs to completion before the deadline is checked, so
-# cap every value a query builds or reads. Stored observations obey the same cap
-# so that queries can always read them back.
+# SQLite applies this length limit to values and encoded records.
 MAX_VALUE_BYTES = 1 << 20
+# Leave room for overhead when a query materializes an imported record.
+MAX_IMPORT_RECORD_BYTES = MAX_VALUE_BYTES - 1024
 QUERY_MAX_COLUMNS = 100
 # Text and blob bytes in one query result; later rows are dropped as truncated.
 QUERY_MAX_BYTES = 16 << 20
@@ -64,9 +63,9 @@ QUERY_FUNCTIONS = frozenset(
     nullif percent_rank printf quote rank replace round row_number rtrim sign strftime
     string_agg substr substring sum time timediff total trim typeof unicode unixepoch
     unlikely upper json json_array json_array_length json_error_position json_extract
-    json_group_array json_group_object json_insert json_object json_patch json_quote
+    json_insert json_object json_patch json_quote
     json_remove json_replace json_set json_type json_valid jsonb jsonb_array
-    jsonb_extract jsonb_group_array jsonb_group_object jsonb_insert jsonb_object
+    jsonb_extract jsonb_insert jsonb_object
     jsonb_patch jsonb_remove jsonb_replace
     jsonb_set -> ->>
     acos acosh asin asinh atan atan2 atanh ceil ceiling cos cosh degrees exp floor
@@ -101,6 +100,11 @@ def query_authorizer(
     )
     table_functions = QUERY_TABLE_FUNCTIONS.difference(row[0] for row in relations)
     allowed_tables = QUERY_TABLES | table_functions
+    # SQLite 3.55 added a growth check for text JSON accumulators. JSONB
+    # accumulators can still grow beyond SQLITE_LIMIT_LENGTH before finalizing.
+    allowed_functions = QUERY_FUNCTIONS
+    if sqlite3.sqlite_version_info >= (3, 55, 0):
+        allowed_functions |= {"json_group_array", "json_group_object"}
 
     def authorize(
         action: int,
@@ -122,7 +126,10 @@ def query_authorizer(
             and table.lower() in allowed_tables
         ):
             return sqlite3.SQLITE_OK
-        if action == sqlite3.SQLITE_FUNCTION and column_or_function in QUERY_FUNCTIONS:
+        if (
+            action == sqlite3.SQLITE_FUNCTION
+            and column_or_function in allowed_functions
+        ):
             return sqlite3.SQLITE_OK
         return sqlite3.SQLITE_DENY
 
@@ -143,12 +150,18 @@ def _fetch_rows(cursor: sqlite3.Cursor, limit: int) -> tuple[list[Any], bool]:
     rows: list[Any] = []
     used = 0
     for row in cursor:
-        size = sum(len(cell) for cell in row if isinstance(cell, str | bytes))
-        if len(rows) == limit or used + size > QUERY_MAX_BYTES:
+        if len(rows) == limit:
+            return rows, True
+        size = sum(
+            len(cell.encode("utf-8")) if isinstance(cell, str) else len(cell)
+            for cell in row
+            if isinstance(cell, str | bytes)
+        )
+        if used + size > QUERY_MAX_BYTES:
             if not rows:
                 msg = (
                     f"one result row holds over {QUERY_MAX_BYTES} bytes of text or"
-                    " blobs; select fewer columns or a substr() of large values"
+                    " blobs. Select fewer columns or return smaller values."
                 )
                 raise ToolError(msg)
             return rows, True
@@ -181,10 +194,11 @@ def read_only_query(db: Path, sql: str, max_rows: int = 200) -> dict[str, Any]:
             rows, truncated = _fetch_rows(cursor, limit)
     except sqlite3.Error as exc:
         msg = f"{type(exc).__name__}: {exc}"
-        if isinstance(exc, sqlite3.DataError) and "too big" in str(exc):
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_TOOBIG:
             msg += (
-                f" (query values are limited to {MAX_VALUE_BYTES} bytes;"
-                " select a substr() of large text or narrow the query)"
+                f". SQLite values and encoded records are limited to {MAX_VALUE_BYTES}"
+                " bytes. Select fewer columns, omit oversized stored fields, or"
+                " reduce the size of computed values."
             )
         raise ToolError(msg) from exc
     return {
@@ -204,13 +218,6 @@ def schema_text(db: Path) -> str:
     return ";\n\n".join(r[0] for r in rows) + ";"
 
 
-def _check_stored_size(label: str, text: str | None) -> None:
-    """Refuse a value that ``query`` could not read back."""
-    if text is not None and len(text.encode()) > MAX_VALUE_BYTES:
-        msg = f"{label} is over the {MAX_VALUE_BYTES}-byte limit for stored values"
-        raise ToolError(msg)
-
-
 def save_observations(  # noqa: PLR0913 - mirrors the MCP tool's arguments
     db: Path,
     source: str,
@@ -228,19 +235,25 @@ def save_observations(  # noqa: PLR0913 - mirrors the MCP tool's arguments
         return str(item[key_field])
 
     params = {"source": source, "kind": kind, "items": len(items), "key": key_field}
-    # Serialized as store.start_run and store.add_observations will store them.
-    _check_stored_size("source, kind or key_field", json.dumps(params, sort_keys=True))
-    _check_stored_size("note", note)
-    keyed: list[tuple[str | None, dict[str, Any]]] = []
-    for index, item in enumerate(items):
-        key = key_of(item)
-        _check_stored_size(f"items[{index}]", json.dumps(item, sort_keys=True))
-        _check_stored_size(f"items[{index}] key", key)
-        keyed.append((key, item))
-    with closing(store.connect(db)) as conn, conn:
-        run_id = store.start_run(conn, "import", params, commit=False)
-        saved = store.add_observations(conn, run_id, source, kind, keyed, commit=False)
-        store.finish_run(conn, run_id, "ok", note, commit=False)
+    keyed = ((key_of(item), item) for item in items)
+    with closing(store.connect(db)) as conn:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_IMPORT_RECORD_BYTES)
+        try:
+            with conn:
+                run_id = store.start_run(conn, "import", params, commit=False)
+                saved = store.add_observations(
+                    conn, run_id, source, kind, keyed, commit=False
+                )
+                store.finish_run(conn, run_id, "ok", note, commit=False)
+        except sqlite3.Error as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_TOOBIG:
+                raise
+            limit = conn.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+            msg = (
+                f"An encoded import record exceeds the {limit}-byte SQLite limit."
+                " Shorten the observation, its metadata, or the run note."
+            )
+            raise ToolError(msg) from exc
     return {"run_id": run_id, "saved": saved}
 
 
@@ -387,7 +400,14 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
 
     @server.tool()
     async def query(sql: str, max_rows: int = 200) -> dict[str, Any]:
-        """Run one read-only SQL statement over the store and return its rows."""
+        """Run one read-only SELECT over the store.
+
+        Results have up to 100 columns and 1000 rows. Text and blobs share a
+        16 MiB budget before JSON encoding. Omitting a row sets truncated=true.
+        A first row over the budget raises an error. SQLite limits individual
+        values and encoded records to 1 MiB. Text JSON aggregates require
+        SQLite 3.55 or newer. JSONB aggregates are disabled.
+        """
         return await anyio.to_thread.run_sync(read_only_query, db, sql, max_rows)
 
     @server.tool(name="report")
@@ -420,6 +440,9 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
         items: the findings, one JSON object each, stored as given.
         key_field: the field that identifies the same thing over time,
             e.g. "icao" for aircraft or "mmsi" for ships.
+
+        Each encoded observation or run record must fit in 1,047,552 bytes,
+        including metadata and any run note. An oversized record rejects the batch.
         """
         return await anyio.to_thread.run_sync(
             lambda: save_observations(

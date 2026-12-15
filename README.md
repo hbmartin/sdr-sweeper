@@ -155,16 +155,20 @@ sqlite3 data/sdr.db "SELECT * FROM devices ORDER BY packets DESC"
 claude mcp add sdr-sweeper -s local -- uv run --directory "$PWD" sdr-sweeper --db "$PWD/data/sdr.db" mcp
 ```
 
+To start a fresh survey, use a new path such as `--db "$PWD/data/v2/sdr.db"` in the MCP registration and CLI commands. The server creates the survey on startup.
+
 | Tool | What it does |
 |---|---|
-| `schema`, `query` | Read the schema and run one read-only `SELECT` using common analytic functions (10 s query limit) |
+| `schema`, `query` | Read the schema and run one read-only `SELECT` using common analytic functions |
 | `report` | The same summary as `sdr-sweeper report` |
 | `capture_ism`, `capture_sweep` | Run one capture at a time and store the results. Cancelling stops the radio program |
-| `record_observations` | Save findings from other tools, e.g. AetherLink aircraft keyed by `icao`. Each item, as JSON, and the note must be at most 1 MiB |
+| `record_observations` | Save findings from other tools, e.g. AetherLink aircraft keyed by `icao`. Each encoded observation or run record must fit in 1,047,552 bytes, including metadata and any run note. An oversized record rejects the batch. |
 | `identify`, `update_sigidwiki` | Band + sigidwiki candidates; refresh the wiki cache |
 
 [AetherLink](https://github.com/N-Erickson/AetherLink-SDR-MCP) drives the radio live but keeps nothing. `record_observations` is how its aircraft, ships, pagers and ISM devices join the same history as everything else.
 
-`query` supports survey tables, views, and SQL schema metadata. Binary cells use `{"type":"blob","base64":"…"}`. Non-finite numbers use `{"type":"float","value":"Infinity"}`, with `"-Infinity"` and `"NaN"` for the other values. SQL `NULL` is returned as JSON `null`. A query may build or read values of up to 1 MiB and return up to 100 columns. A result stops at `max_rows` rows (at most 1000) or about 16 MiB of text and blobs, whichever comes first, and is then marked `"truncated": true`. The server upgrades pre-observations databases when it starts.
+`query` supports survey tables, views, and SQL schema metadata. Binary cells use `{"type":"blob","base64":"…"}`. Non-finite numbers use `{"type":"float","value":"Infinity"}`, with `"-Infinity"` and `"NaN"` for the other values. SQL `NULL` is returned as JSON `null`. SQLite limits values and encoded records to 1 MiB and results to 100 columns. A SQLite progress handler checks a 10-second deadline.
 
-Analytic functions depend on the SQLite library linked to Python. Math functions require `SQLITE_ENABLE_MATH_FUNCTIONS`. MCP queries using `json_each` or `json_tree` require SQLite 3.41 or later with JSON support. `jsonb_each` and `jsonb_tree` require SQLite 3.51 or later with JSON support. The server can start and run basic queries without these optional features.
+Results include up to `max_rows` rows (at most 1000). UTF-8 text and raw blob cells share a 16 MiB budget measured before JSON encoding. If either limit causes a row to be omitted, the result has `"truncated": true`. A first row that exceeds the byte budget raises an error. The server upgrades pre-observations databases when it starts.
+
+Analytic functions depend on the SQLite library linked to Python. Math functions require `SQLITE_ENABLE_MATH_FUNCTIONS`. MCP queries using `json_each` or `json_tree` require SQLite 3.41 or later with JSON support. `jsonb_each` and `jsonb_tree` require SQLite 3.51 or later with JSON support. `json_group_array` and `json_group_object` require SQLite 3.55 or later. The MCP query tool disables `jsonb_group_array` and `jsonb_group_object` because their intermediate buffers can grow beyond SQLite's value limit.
