@@ -20,22 +20,32 @@ from __future__ import annotations
 
 import bisect
 import math
-import subprocess
+import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from sdr_sweeper import bands, store
 from sdr_sweeper.models import Bin, Signal
-from sdr_sweeper.tools import find_tool, log_summary, missing_note
+from sdr_sweeper.tools import (
+    CaptureCancelledError,
+    CaptureProcess,
+    find_tool,
+    log_summary,
+    missing_note,
+)
 
 if TYPE_CHECKING:
-    import sqlite3
     from collections.abc import Iterable
     from pathlib import Path
 
 CSV_FIXED_FIELDS = 6  # date, time, Hz low, Hz high, Hz step, samples
 ENGINES = ("soapy_power", "rtl_power")
+CSV_MIN_BINS = 2
+
+
+class SweepSettingsError(ValueError):
+    """The selected engine cannot run the requested sweep."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,12 +83,15 @@ class SweepResult:
     note: str | None = None
 
 
-def _local_to_utc(date: str, time: str) -> str:
-    stamp = datetime.fromisoformat(f"{date}T{time}").astimezone(UTC)
+def _csv_timestamp(date: str, time: str, engine: str) -> str:
+    stamp = datetime.fromisoformat(f"{date}T{time}")
+    if stamp.tzinfo is None and engine == "soapy_power":
+        stamp = stamp.replace(tzinfo=UTC)
+    stamp = stamp.astimezone(UTC)
     return stamp.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def parse_csv(lines: Iterable[str]) -> list[Bin]:
+def parse_csv(lines: Iterable[str], *, engine: str = "rtl_power") -> list[Bin]:
     """Parse rtl_power CSV rows into bins, averaging bins that hops overlap."""
     acc: dict[int, list[float]] = {}
     stamp: dict[int, str] = {}
@@ -87,9 +100,11 @@ def parse_csv(lines: Iterable[str]) -> list[Bin]:
         if len(parts) <= CSV_FIXED_FIELDS:
             continue
         try:
-            ts = _local_to_utc(parts[0], parts[1])
+            ts = _csv_timestamp(parts[0], parts[1], engine)
             low, step = float(parts[2]), float(parts[4])
         except ValueError:
+            continue
+        if not math.isfinite(low + (len(parts) - CSV_FIXED_FIELDS) * step) or step <= 0:
             continue
         for i, cell in enumerate(parts[CSV_FIXED_FIELDS:]):
             try:
@@ -167,6 +182,39 @@ def find_signals(bins: list[Bin], detect: DetectSettings | None = None) -> list[
     return signals
 
 
+def validate_settings(settings: SweepSettings) -> tuple[float, float] | None:
+    """Validate the sweep and return Soapy's nominal bin spacing and crop fraction."""
+    if settings.engine not in ENGINES:
+        msg = f"unknown sweep engine {settings.engine!r}; choose from {ENGINES}"
+        raise SweepSettingsError(msg)
+    if not 0 < settings.start_hz < settings.stop_hz:
+        msg = "the sweep needs positive start and stop frequencies in ascending order"
+        raise SweepSettingsError(msg)
+    if settings.bin_hz <= 0 or settings.interval_s <= 0:
+        msg = "bin width and integration time must be positive"
+        raise SweepSettingsError(msg)
+    if not math.isfinite(settings.gain) or not 0 <= settings.crop < 1:
+        msg = "gain must be finite and crop must be between 0 (inclusive) and 1"
+        raise SweepSettingsError(msg)
+    if settings.engine == "rtl_power":
+        return None
+    if settings.sample_rate <= 0:
+        msg = "soapy_power needs a positive sample rate"
+        raise SweepSettingsError(msg)
+
+    bins = math.ceil(settings.sample_rate / settings.bin_hz)
+    # Soapy rounds the number of cropped bins up to the next even count.
+    cropped = 2 * math.ceil(settings.crop * bins / 2)
+    if bins - cropped < CSV_MIN_BINS:
+        msg = (
+            f"soapy_power retains fewer than two FFT bins at {settings.bin_hz / 1e3:g}"
+            " kHz. Choose a smaller bin width or use --engine rtl_power"
+            " (engine='rtl_power' in MCP)."
+        )
+        raise SweepSettingsError(msg)
+    return settings.sample_rate / bins, cropped / bins
+
+
 def build_command(program: str, settings: SweepSettings, out_csv: Path) -> list[str]:
     """Build the argument list for one pass with ``settings.engine``."""
     if settings.engine == "soapy_power":
@@ -218,41 +266,48 @@ def capture(
     settings: SweepSettings,
     raw_dir: Path,
     detect: DetectSettings | None = None,
+    *,
+    control: CaptureProcess | None = None,
 ) -> SweepResult:
     """Run one pass, then store its bins and detected signals."""
-    program = find_tool(settings.engine) if settings.engine in ENGINES else None
+    validate_settings(settings)
+    control = control if control is not None else CaptureProcess()
     run_id = store.start_run(conn, "sweep", asdict(settings))
-    if program is None:
-        note = (
-            missing_note(settings.engine)
-            if settings.engine in ENGINES
-            else f"unknown sweep engine {settings.engine!r}; choose from {ENGINES}"
-        )
-        store.finish_run(conn, run_id, "failed", note)
-        return SweepResult(run_id=run_id, status="failed", note=note)
-
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    out_csv = raw_dir / f"sweep-{run_id}.csv"
-    log_path = raw_dir / f"sweep-{run_id}.log"
-    cmd = build_command(program, settings, out_csv)
     try:
-        with log_path.open("w") as log:
-            proc = subprocess.run(cmd, stdout=log, stderr=log, check=False)  # noqa: S603
-    except KeyboardInterrupt:
+        control.check_cancelled()
+        program = find_tool(settings.engine)
+        if program is None:
+            note = missing_note(settings.engine)
+        else:
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            out_csv = raw_dir / f"sweep-{run_id}.csv"
+            log_path = raw_dir / f"sweep-{run_id}.log"
+            cmd = build_command(program, settings, out_csv)
+            with (
+                log_path.open("w") as log,
+                control.open(cmd, stdout=log, stderr=log) as proc,
+            ):
+                returncode = proc.wait()
+            control.check_cancelled()
+            bins = (
+                parse_csv(out_csv.read_text().splitlines(), engine=settings.engine)
+                if returncode == 0 and out_csv.exists()
+                else []
+            )
+            if bins:
+                signals = tuple(find_signals(bins, detect))
+                with conn:
+                    store.add_bins(conn, run_id, bins, commit=False)
+                    store.add_signals(conn, run_id, signals, commit=False)
+                    control.check_cancelled()
+                    store.finish_run(conn, run_id, "ok", commit=False)
+                return SweepResult(run_id, "ok", len(bins), signals)
+            tail = log_summary(log_path)
+            note = f"{settings.engine} exited {returncode} with no bins: {tail}"
+    except CaptureCancelledError, KeyboardInterrupt:
         store.finish_run(conn, run_id, "interrupted")
         return SweepResult(run_id=run_id, status="interrupted")
-
-    bins = parse_csv(out_csv.read_text().splitlines()) if out_csv.exists() else []
-    if proc.returncode != 0 or not bins:
-        tail = log_summary(log_path)
-        note = (
-            f"{settings.engine} exited {proc.returncode} with {len(bins)} bins: {tail}"
-        )
-        store.finish_run(conn, run_id, "failed", note)
-        return SweepResult(run_id=run_id, status="failed", note=note)
-
-    signals = tuple(find_signals(bins, detect))
-    store.add_bins(conn, run_id, bins)
-    store.add_signals(conn, run_id, signals)
-    store.finish_run(conn, run_id, "ok")
-    return SweepResult(run_id=run_id, status="ok", bins=len(bins), signals=signals)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        note = f"{settings.engine} capture failed: {exc}"
+    store.finish_run(conn, run_id, "failed", note)
+    return SweepResult(run_id=run_id, status="failed", note=note)

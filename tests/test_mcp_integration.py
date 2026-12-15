@@ -1,0 +1,152 @@
+# Copyright 2026 Harold Martin
+# SPDX-License-Identifier: Apache-2.0
+"""Verify protocol responses and store lifecycle through MCP."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import sys
+from contextlib import closing
+from threading import Event
+from typing import TYPE_CHECKING, Any
+
+import anyio
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from sdr_sweeper import mcp_server, store
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def test_stdio_upgrades_legacy_survey_before_first_query(tmp_path: Path) -> None:
+    db = tmp_path / "legacy.db"
+    with closing(store.connect(db)) as conn, conn:
+        conn.execute("DROP TABLE observations")
+        run = store.start_run(conn, "sweep", {})
+        store.finish_run(conn, run, "ok")
+
+    async def exercise() -> None:
+        launch = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "sdr_sweeper.cli", "--db", str(db), "mcp"],
+        )
+        with anyio.fail_after(10):
+            async with (
+                stdio_client(launch) as (reader, writer),
+                ClientSession(reader, writer) as session,
+            ):
+                await session.initialize()
+                observations = await session.call_tool(
+                    "query", {"sql": "SELECT COUNT(*) FROM observations"}
+                )
+                assert not observations.isError
+                assert observations.structuredContent is not None
+                assert observations.structuredContent["rows"] == [[0]]
+                tools = {tool.name for tool in (await session.list_tools()).tools}
+                assert tools == {
+                    "schema",
+                    "query",
+                    "report",
+                    "record_observations",
+                    "identify",
+                    "update_sigidwiki",
+                    "capture_ism",
+                    "capture_sweep",
+                }
+                blob = await session.call_tool(
+                    "query", {"sql": "SELECT X'80FF' AS sample"}
+                )
+                assert not blob.isError
+                assert blob.structuredContent == {
+                    "columns": ["sample"],
+                    "rows": [[{"type": "blob", "base64": "gP8="}]],
+                    "truncated": False,
+                }
+                invalid = await session.call_tool(
+                    "query", {"sql": "SELECT missing FROM runs"}
+                )
+                assert invalid.isError
+                saved = await session.call_tool(
+                    "record_observations",
+                    {
+                        "source": "survey",
+                        "kind": "aircraft",
+                        "key_field": "icao",
+                        "items": [{"icao": "A1B2C3"}],
+                    },
+                )
+                assert not saved.isError
+                assert saved.structuredContent == {"run_id": 2, "saved": 1}
+                result = await session.call_tool(
+                    "query",
+                    {"sql": "SELECT data ->> 'icao' AS icao FROM observations"},
+                )
+                assert not result.isError
+                assert result.structuredContent is not None
+                assert result.structuredContent["rows"] == [["A1B2C3"]]
+
+    asyncio.run(exercise())
+
+
+def test_observation_import_rollback_and_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "survey.db"
+
+    def fail_finalization(*_args: object, **_kwargs: object) -> None:
+        msg = "simulated finalization failure"
+        raise sqlite3.OperationalError(msg)
+
+    items = [{"icao": "A1B2C3"}]
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "finish_run", fail_finalization)
+        with pytest.raises(sqlite3.OperationalError, match="finalization failure"):
+            mcp_server.save_observations(
+                db, "survey", "aircraft", items, key_field="icao"
+            )
+    with closing(store.connect_read_only(db)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0] == 0
+    assert mcp_server.save_observations(
+        db, "survey", "aircraft", items, key_field="icao"
+    ) == {
+        "run_id": 1,
+        "saved": 1,
+    }
+
+
+def test_mcp_query_yields_while_waiting_on_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read_only_query = mcp_server.read_only_query
+    started, release = Event(), Event()
+
+    def slow_query(db: Path, sql: str, max_rows: int) -> dict[str, Any]:
+        started.set()
+        if not release.wait(timeout=2):
+            msg = "the event loop did not progress"
+            raise TimeoutError(msg)
+        return read_only_query(db, sql, max_rows)
+
+    monkeypatch.setattr(mcp_server, "read_only_query", slow_query)
+    db = tmp_path / "survey.db"
+    store.prepare(db)
+    server = mcp_server.build_server(db, tmp_path / "raw", tmp_path / "cache")
+
+    async def exercise() -> None:
+        task = asyncio.create_task(
+            server.call_tool("query", {"sql": "SELECT COUNT(*) FROM runs"})
+        )
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert not task.done()
+            assert await server.list_tools()
+        finally:
+            release.set()
+            await task
+
+    asyncio.run(exercise())

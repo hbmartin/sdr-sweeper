@@ -12,26 +12,57 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from contextlib import closing
+from base64 import b64encode
+from contextlib import asynccontextmanager, closing
 from typing import TYPE_CHECKING, Any
 
 import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 from sdr_sweeper import bands, ism, report, sigid, store, sweep
+from sdr_sweeper.tools import CaptureProcess
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Callable
     from pathlib import Path
 
 MAX_ROWS = 1000
 QUERY_SECONDS = 10.0
 MAX_ISM_SECONDS = 900
 TOP_SIGNALS = 15
+QUERY_TABLES = frozenset(
+    {
+        "runs",
+        "ism_events",
+        "devices",
+        "sweep_bins",
+        "signals",
+        "observations",
+        "sqlite_master",
+        "sqlite_schema",
+    }
+)
+QUERY_FUNCTIONS = frozenset(
+    """\
+    abs avg char coalesce concat concat_ws count cume_dist date datetime dense_rank
+    first_value format glob group_concat hex if ifnull iif instr julianday lag
+    last_value lead length like likelihood likely lower ltrim max min nth_value ntile
+    nullif percent_rank printf quote rank replace round row_number rtrim sign strftime
+    string_agg substr substring sum time timediff total trim typeof unicode unixepoch
+    unlikely upper json json_array json_array_length json_error_position json_extract
+    json_group_array json_group_object json_insert json_object json_patch json_quote
+    json_remove json_replace json_set json_type json_valid jsonb jsonb_array
+    jsonb_extract jsonb_group_array jsonb_group_object jsonb_insert jsonb_object
+    jsonb_patch jsonb_remove jsonb_replace
+    jsonb_set -> ->>
+""".split()  # noqa: SIM905 - keep related SQLite functions together
+)
 
 INSTRUCTIONS = """\
 sdr-sweeper keeps a long-term SQLite history of what this RTL-SDR has heard.
 
-- schema / query: read-only SQL over runs, ism_events, devices (view),
+- schema / query: read-only SELECTs over runs, ism_events, devices (view),
   sweep_bins, signals and observations. Times are ISO 8601 UTC.
 - report: text summary of everything so far.
 - capture_ism / capture_sweep: run rtl_433 or a wideband sweep and store the
@@ -45,32 +76,62 @@ Band labels and wiki candidates are hints, not identifications.
 """
 
 
+def authorize_query(
+    action: int,
+    table: str | None,
+    column_or_function: str | None,
+    database: str | None,
+    _source: str | None,
+) -> int:
+    """Allow SELECTs on the survey relations and approved read-only functions."""
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE):
+        return sqlite3.SQLITE_OK
+    # COUNT(*) may report an empty column and omit the database name.
+    main_read = database == "main" or (database is None and column_or_function == "")
+    if action == sqlite3.SQLITE_READ and table in QUERY_TABLES and main_read:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_FUNCTION and column_or_function in QUERY_FUNCTIONS:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def _json_cell(value: object) -> object:
+    if isinstance(value, bytes):
+        return {"type": "blob", "base64": b64encode(value).decode("ascii")}
+    return value
+
+
 def read_only_query(db: Path, sql: str, max_rows: int = 200) -> dict[str, Any]:
     """Run one SQL statement against ``db`` without any way to modify it."""
     if not db.exists():
-        return {"error": f"no database at {db} yet; run a capture first"}
+        msg = f"no database at {db} yet; run a capture first"
+        raise ToolError(msg)
     limit = max(1, min(max_rows, MAX_ROWS))
     deadline = time.monotonic() + QUERY_SECONDS
-    uri = db.resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
-        conn.execute("PRAGMA query_only = ON")
-        conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
-        try:
+    try:
+        with closing(store.connect_read_only(db)) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            conn.set_authorizer(authorize_query)
+            conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
             cursor = conn.execute(sql)
-            columns = [d[0] for d in cursor.description or ()]
+            if cursor.description is None:
+                msg = "query expects one SELECT statement"
+                raise ToolError(msg)
+            columns = [d[0] for d in cursor.description]
             rows = cursor.fetchmany(limit + 1)
-        except sqlite3.Error as exc:
-            return {"error": f"{type(exc).__name__}: {exc}"}
+    except sqlite3.Error as exc:
+        msg = f"{type(exc).__name__}: {exc}"
+        raise ToolError(msg) from exc
     return {
         "columns": columns,
-        "rows": [list(r) for r in rows[:limit]],
+        "rows": [[_json_cell(cell) for cell in row] for row in rows[:limit]],
         "truncated": len(rows) > limit,
     }
 
 
 def schema_text(db: Path) -> str:
     """Return the store's tables and views as SQL."""
-    with closing(store.connect(db)) as conn:
+    with closing(store.connect_read_only(db)) as conn:
         rows = conn.execute(
             "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL"
             " AND name NOT LIKE 'sqlite_%' ORDER BY type DESC, name"
@@ -95,12 +156,12 @@ def save_observations(  # noqa: PLR0913 - mirrors the MCP tool's arguments
         return str(item[key_field])
 
     params = {"source": source, "kind": kind, "items": len(items), "key": key_field}
-    with closing(store.connect(db)) as conn:
-        run_id = store.start_run(conn, "import", params)
+    with closing(store.connect(db)) as conn, conn:
+        run_id = store.start_run(conn, "import", params, commit=False)
         saved = store.add_observations(
-            conn, run_id, source, kind, ((key_of(i), i) for i in items)
+            conn, run_id, source, kind, ((key_of(i), i) for i in items), commit=False
         )
-        store.finish_run(conn, run_id, "ok", note)
+        store.finish_run(conn, run_id, "ok", note, commit=False)
     return {"run_id": run_id, "saved": saved}
 
 
@@ -111,15 +172,21 @@ def identify_frequency(
     limit: int = 5,
 ) -> dict[str, Any]:
     """Likely band and sigidwiki candidates for a frequency."""
+    if limit <= 0:
+        msg = "candidate limit must be positive"
+        raise ToolError(msg)
     hz = freq_mhz * 1e6
     every = sigid.candidates(hz, entries, width_khz * 1e3, limit=None)
-    return {
+    result = {
         "freq_mhz": freq_mhz,
         "band": bands.label(hz),
         "sigidwiki_cached": bool(entries),
         "sigidwiki_matches": len(every),
         "sigidwiki": [sigid.describe(m) for m in every[:limit]],
     }
+    if not entries:
+        result["sigidwiki_hint"] = sigid.MCP_REFRESH_HINT
+    return result
 
 
 def run_ism(  # noqa: PLR0913 - mirrors the MCP tool's arguments
@@ -130,6 +197,7 @@ def run_ism(  # noqa: PLR0913 - mirrors the MCP tool's arguments
     seconds: int,
     hop_seconds: int,
     gain_db: float | None,
+    control: CaptureProcess,
 ) -> dict[str, Any]:
     """Blocking rtl_433 capture, for a worker thread."""
     settings = ism.IsmSettings(
@@ -139,7 +207,7 @@ def run_ism(  # noqa: PLR0913 - mirrors the MCP tool's arguments
         gain=gain_db,
     )
     with closing(store.connect(db)) as conn:
-        result = ism.capture(conn, settings, raw_dir)
+        result = ism.capture(conn, settings, raw_dir, control=control)
     return {
         "run_id": result.run_id,
         "status": result.status,
@@ -154,11 +222,12 @@ def run_sweep(
     raw_dir: Path,
     settings: sweep.SweepSettings,
     threshold_db: float,
+    control: CaptureProcess,
 ) -> dict[str, Any]:
     """Blocking sweep, for a worker thread."""
     detect = sweep.DetectSettings(threshold_db=threshold_db)
     with closing(store.connect(db)) as conn:
-        result = sweep.capture(conn, settings, raw_dir, detect)
+        result = sweep.capture(conn, settings, raw_dir, detect, control=control)
     strongest = sorted(result.signals, key=lambda s: s.snr_db, reverse=True)
     return {
         "run_id": result.run_id,
@@ -178,28 +247,87 @@ def run_sweep(
     }
 
 
-def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:
+async def _run_capture(
+    lock: anyio.Lock, work: Callable[[CaptureProcess], dict[str, Any]]
+) -> dict[str, Any]:
+    """Hold the receiver through the child's exit and the final store write."""
+    try:
+        lock.acquire_nowait()
+    except anyio.WouldBlock as exc:
+        msg = "the receiver is busy with another sdr-sweeper capture"
+        raise ToolError(msg) from exc
+    try:
+        control = CaptureProcess()
+        done = anyio.Event()
+        result: dict[str, Any] = {}
+        failure: Exception | None = None
+
+        async def worker() -> None:
+            nonlocal result, failure
+            with anyio.CancelScope(shield=True):
+                try:
+                    result = await anyio.to_thread.run_sync(work, control)
+                except Exception as exc:  # noqa: BLE001 - propagate outside the task group
+                    failure = exc
+                finally:
+                    done.set()
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(worker)
+            try:
+                await done.wait()
+            except anyio.get_cancelled_exc_class():
+                with anyio.CancelScope(shield=True):
+                    # Let cleanup run even when the default worker pool is full.
+                    await anyio.to_thread.run_sync(
+                        control.cancel, limiter=anyio.CapacityLimiter(1)
+                    )
+                raise
+        if failure is not None:
+            raise failure
+        return result
+    finally:
+        lock.release()
+
+
+def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa: C901 - tool declarations
     """Create the MCP server bound to one store."""
-    server = FastMCP("sdr-sweeper", instructions=INSTRUCTIONS)
+
+    @asynccontextmanager
+    async def lifespan(_server: FastMCP) -> AsyncGenerator[None]:
+        await anyio.to_thread.run_sync(store.prepare, db)
+        yield
+
+    server = FastMCP("sdr-sweeper", instructions=INSTRUCTIONS, lifespan=lifespan)
+    receiver = anyio.Lock()
 
     @server.tool()
-    def schema() -> str:
+    async def schema() -> str:
         """Return the SQL schema of the store (tables, indexes and views)."""
-        return schema_text(db)
+        return await anyio.to_thread.run_sync(schema_text, db)
 
     @server.tool()
-    def query(sql: str, max_rows: int = 200) -> dict[str, Any]:
+    async def query(sql: str, max_rows: int = 200) -> dict[str, Any]:
         """Run one read-only SQL statement over the store and return its rows."""
-        return read_only_query(db, sql, max_rows)
+        return await anyio.to_thread.run_sync(read_only_query, db, sql, max_rows)
 
     @server.tool(name="report")
-    def report_tool(top: int = 25) -> str:
+    async def report_tool(top: int = 25) -> str:
         """Summarize captures, decoded devices, observations and the latest sweep."""
-        with closing(store.connect(db)) as conn:
-            return report.render(conn, top, sigid.load(sigid_cache))
+
+        def render() -> str:
+            with closing(store.connect_read_only(db)) as conn:
+                return report.render(
+                    conn,
+                    top,
+                    sigid.load(sigid_cache),
+                    cache_hint=sigid.MCP_REFRESH_HINT,
+                )
+
+        return await anyio.to_thread.run_sync(render)
 
     @server.tool()
-    def record_observations(
+    async def record_observations(
         source: str,
         kind: str,
         items: list[dict[str, Any]],
@@ -214,16 +342,22 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:
         key_field: the field that identifies the same thing over time,
             e.g. "icao" for aircraft or "mmsi" for ships.
         """
-        return save_observations(
-            db, source, kind, items, key_field=key_field, note=note
+        return await anyio.to_thread.run_sync(
+            lambda: save_observations(
+                db, source, kind, items, key_field=key_field, note=note
+            )
         )
 
     @server.tool()
-    def identify(
+    async def identify(
         freq_mhz: float, width_khz: float = 0, limit: int = 5
     ) -> dict[str, Any]:
         """Likely US band and Signal Identification Wiki candidates for a frequency."""
-        return identify_frequency(freq_mhz, sigid.load(sigid_cache), width_khz, limit)
+        return await anyio.to_thread.run_sync(
+            lambda: identify_frequency(
+                freq_mhz, sigid.load(sigid_cache), width_khz, limit
+            )
+        )
 
     @server.tool()
     async def update_sigidwiki() -> dict[str, Any]:
@@ -245,15 +379,17 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:
         seconds: how long to listen, at most 900.
         """
         freqs = freqs_mhz or [433.92]
-        return await anyio.to_thread.run_sync(
-            lambda: run_ism(
+        return await _run_capture(
+            receiver,
+            lambda control: run_ism(
                 db,
                 raw_dir,
                 freqs_mhz=freqs,
                 seconds=seconds,
                 hop_seconds=hop_seconds,
                 gain_db=gain_db,
-            )
+                control=control,
+            ),
         )
 
     @server.tool()
@@ -280,8 +416,10 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:
             interval_s=seconds,
             engine=engine,
         )
-        return await anyio.to_thread.run_sync(
-            lambda: run_sweep(db, raw_dir, settings, threshold_db)
+        sweep.validate_settings(settings)
+        return await _run_capture(
+            receiver,
+            lambda control: run_sweep(db, raw_dir, settings, threshold_db, control),
         )
 
     return server

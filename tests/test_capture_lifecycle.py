@@ -1,0 +1,168 @@
+# Copyright 2026 Harold Martin
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the shared capture lifecycle with disposable processes."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import time
+from contextlib import closing
+from typing import TYPE_CHECKING
+
+import anyio
+import pytest
+from mcp.server.fastmcp.exceptions import ToolError
+
+from sdr_sweeper import cli, ism, mcp_server, store, sweep
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+CSV_ROW = (
+    "2026-12-14, 20:00:00, 88000000.0, 88960000.0, 240000.0, 4, -70, -45, -70, -80"
+)
+
+
+@pytest.mark.skipif(
+    not hasattr(time, "tzset"), reason="requires POSIX timezone support"
+)
+def test_sweep_stores_engine_timestamps_in_utc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def write_csv(program: str, _settings: sweep.SweepSettings, csv: Path) -> list[str]:
+        return [
+            program,
+            "-c",
+            (
+                "import sys; from pathlib import Path; "
+                "Path(sys.argv[1]).write_text(sys.argv[2])"
+            ),
+            str(csv),
+            CSV_ROW,
+        ]
+
+    monkeypatch.setattr(sweep, "find_tool", lambda _: sys.executable)
+    monkeypatch.setattr(sweep, "build_command", write_csv)
+    try:
+        with (
+            monkeypatch.context() as timezone,
+            closing(store.connect(":memory:")) as conn,
+        ):
+            timezone.setenv("TZ", "PST8")
+            time.tzset()
+            for engine in sweep.ENGINES:
+                result = sweep.capture(
+                    conn, sweep.SweepSettings(engine=engine), tmp_path
+                )
+                assert result.status == "ok"
+            timestamps = conn.execute(
+                "SELECT DISTINCT run_id, ts FROM sweep_bins ORDER BY run_id"
+            ).fetchall()
+        assert [row["ts"] for row in timestamps] == [
+            "2026-12-14T20:00:00Z",
+            "2026-12-15T04:00:00Z",
+        ]
+    finally:
+        time.tzset()
+
+
+@pytest.mark.parametrize("width", ["1M", "1.2M"])
+def test_incompatible_soapy_geometry_stops_before_recording_a_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], width: str
+) -> None:
+    path = tmp_path / "untouched.db"
+    assert sweep.validate_settings(sweep.SweepSettings()) == (240_000, 0.4)
+    assert (
+        sweep.validate_settings(
+            sweep.SweepSettings(bin_hz=cli.parse_hz(width), engine="rtl_power")
+        )
+        is None
+    )
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--db", str(path), "sweep", "--bin", width])
+    assert error.value.code == 2
+    assert "--engine rtl_power" in capsys.readouterr().err
+    assert not path.exists()
+
+    server = mcp_server.build_server(path, tmp_path / "raw", tmp_path / "cache")
+    with pytest.raises(ToolError, match="rtl_power"):
+        asyncio.run(
+            server.call_tool("capture_sweep", {"bin_khz": cli.parse_hz(width) / 1e3})
+        )
+    assert not path.exists()
+
+
+def test_capture_failures_are_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw_file = tmp_path / "file"
+    raw_file.touch()
+    missing_program = str(tmp_path / "missing-program")
+    monkeypatch.setattr(sweep, "find_tool", lambda _: missing_program)
+    monkeypatch.setattr(ism, "find_tool", lambda _: missing_program)
+    with closing(store.connect(":memory:")) as conn:
+        assert sweep.capture(conn, sweep.SweepSettings(), raw_file).status == "failed"
+        assert (
+            ism.capture(conn, ism.IsmSettings(seconds=1), tmp_path).status == "failed"
+        )
+        runs = conn.execute(
+            "SELECT status, ended_at, note FROM runs ORDER BY id"
+        ).fetchall()
+    assert [row["status"] for row in runs] == ["failed", "failed"]
+    assert all(row["ended_at"] and row["note"] for row in runs)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX child signals")
+def test_mcp_cancellation_reaps_receiver_and_keeps_ism_packets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "survey.db"
+    pid_file = tmp_path / "radio.pid"
+    program = (
+        "import os, signal, sys, time; from pathlib import Path; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "Path(sys.argv[1]).write_text(str(os.getpid())); "
+        'print(\'{"model": "Test sensor", "id": 1}\', flush=True); '
+        "time.sleep(30)"
+    )
+    monkeypatch.setattr(ism, "find_tool", lambda _: sys.executable)
+    monkeypatch.setattr(
+        ism, "build_command", lambda *_: [sys.executable, "-c", program, str(pid_file)]
+    )
+    monkeypatch.setattr(sweep, "find_tool", lambda _: None)
+    store.prepare(db)
+    server = mcp_server.build_server(db, tmp_path / "raw", tmp_path / "cache")
+
+    async def listen(*, task_status: anyio.abc.TaskStatus[anyio.CancelScope]) -> None:
+        with anyio.CancelScope() as scope:
+            task_status.started(scope)
+            await server.call_tool("capture_ism", {})
+
+    def packet_count() -> int:
+        with closing(store.connect_read_only(db)) as conn:
+            return conn.execute("SELECT COUNT(*) FROM ism_events").fetchone()[0]
+
+    async def exercise() -> None:
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tasks:
+                scope = await tasks.start(listen)
+                while not await anyio.to_thread.run_sync(packet_count):  # noqa: ASYNC110 - wait for an external DB commit
+                    await anyio.sleep(0.01)
+                with pytest.raises(ToolError, match="receiver is busy"):
+                    await server.call_tool("capture_sweep", {})
+                scope.cancel()
+            await server.call_tool("capture_sweep", {})
+
+    asyncio.run(exercise())
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+    assert packet_count() == 1
+    with closing(store.connect_read_only(db)) as conn:
+        assert [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT kind, status, ended_at IS NOT NULL FROM runs ORDER BY id"
+            )
+        ] == [("ism", "interrupted", 1), ("sweep", "failed", 1)]

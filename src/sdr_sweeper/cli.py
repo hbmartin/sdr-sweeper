@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import sys
@@ -26,10 +27,20 @@ HZ_PATTERN = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*([kKmMgG]?)(?:[hH][zZ])?\s*$")
 def parse_hz(text: str) -> int:
     """Parse a frequency such as ``433.92M``, ``250k`` or ``1.7G`` into Hz."""
     match = HZ_PATTERN.match(text)
-    if match is None:
-        msg = f"not a frequency: {text!r} (try 433.92M, 250k, 1.7G)"
+    if match is not None:
+        hz = float(match.group(1)) * SUFFIXES[match.group(2).lower()]
+        if math.isfinite(hz):
+            return round(hz)
+    msg = f"not a frequency: {text!r} (try 433.92M, 250k, 1.7G)"
+    raise argparse.ArgumentTypeError(msg)
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value <= 0:
+        msg = "must be a positive integer"
         raise argparse.ArgumentTypeError(msg)
-    return round(float(match.group(1)) * SUFFIXES[match.group(2).lower()])
+    return value
 
 
 def _print_event(event: IsmEvent) -> None:
@@ -70,9 +81,14 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         engine=args.engine,
     )
     detect = sweep.DetectSettings(threshold_db=args.threshold)
+    geometry = sweep.validate_settings(settings)
+    resolution = f"{settings.bin_hz / 1e3:g} kHz requested bins"
+    if geometry is not None:
+        spacing, crop = geometry
+        resolution += f" ({spacing / 1e3:g} kHz nominal, {crop:.0%} crop)"
     print(
         f"Sweeping {settings.start_hz / 1e6:g}-{settings.stop_hz / 1e6:g} MHz"
-        f" in {settings.bin_hz / 1e3:g} kHz bins with {settings.engine} (one pass)..."
+        f" with {resolution} using {settings.engine} (one pass)..."
     )
     with closing(store.connect(args.db)) as conn:
         result = sweep.capture(conn, settings, args.raw_dir, detect)
@@ -98,7 +114,11 @@ def _cmd_report(args: argparse.Namespace) -> int:
 def _cmd_sigid_update(args: argparse.Namespace) -> int:
     cache = _sigid_cache(args)
     print(f"Downloading the Signal Identification Wiki's signal list to {cache}...")
-    count = sigid.update(cache)
+    try:
+        count = sigid.update(cache)
+    except (OSError, ValueError) as exc:
+        print(f"Wiki refresh failed: {exc}", file=sys.stderr)
+        return 1
     print(f"Cached {count} signals. Source: https://www.sigidwiki.com")
     return 0
 
@@ -108,7 +128,7 @@ def _cmd_identify(args: argparse.Namespace) -> int:
     band = bands.label(args.freq) or "not in the US band table"
     print(f"{args.freq / 1e6:.4f} MHz: {band}")
     if not entries:
-        print("  (run `sdr-sweeper sigid-update` to add sigidwiki candidates)")
+        print(f"  {sigid.CLI_REFRESH_HINT}")
         return 0
     every = sigid.candidates(args.freq, entries, args.width, limit=None)
     found = every[: args.limit]
@@ -116,11 +136,7 @@ def _cmd_identify(args: argparse.Namespace) -> int:
         print("  No sigidwiki entry covers this frequency.")
     for match in found:
         e = match.entry
-        how = (
-            f"{match.distance_hz / 1e3:.0f} kHz from a listed frequency"
-            if match.kind == "frequency"
-            else f"inside its {match.span_hz / 1e6:g} MHz range"
-        )
+        how = sigid.match_detail(match)
         detail = ", ".join(x for x in (e.mode, e.modulation, e.location) if x)
         print(f"  {e.name} ({how}){f' [{detail}]' if detail else ''}")
         print(f"    {e.url}")
@@ -207,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("freq", type=parse_hz, help="e.g. 433.92M")
     p.add_argument("--width", type=parse_hz, default=0, help="signal width, e.g. 200k")
-    p.add_argument("--limit", type=int, default=5, help="candidates to show")
+    p.add_argument("--limit", type=_positive_int, default=5, help="candidates to show")
     p.set_defaults(func=_cmd_identify)
 
     p = sub.add_parser(
@@ -222,10 +238,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for the ``sdr-sweeper`` command."""
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.raw_dir is None:
         args.raw_dir = args.db.parent / "raw"
-    return args.func(args)
+    try:
+        return args.func(args)
+    except sweep.SweepSettingsError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

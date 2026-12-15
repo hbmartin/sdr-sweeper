@@ -2,20 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Candidate identifications from the Signal Identification Wiki (sigidwiki.com).
 
-The wiki states no license for its data, so nothing from it is committed to this
-repository. ``update`` downloads it on request into a local cache (under the
-git-ignored ``data/`` folder), and every match links back to its wiki page.
-
-The wiki's ``Frequencies`` field is sometimes a list of specific frequencies and
-sometimes just the two ends of a range (POCSAG lists 25 MHz and 932 MHz). Two
-values far apart are treated as a range only, so a signal at 932 MHz is not
-reported as an exact POCSAG match.
+``update`` downloads the catalog on request into a git-ignored local cache.
+Every match links back to its wiki page.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -34,6 +29,13 @@ PAGE_SIZE = 500
 MAX_PAGES = 40
 PAUSE_S = 1.0  # be gentle with a volunteer-run wiki
 DEFAULT_CACHE = Path("data/sigidwiki.json")
+CACHE_VERSION = 2
+CLI_REFRESH_HINT = (
+    "Run `sdr-sweeper sigid-update` for this database to refresh candidates."
+)
+MCP_REFRESH_HINT = (
+    "Call update_sigidwiki to refresh the local Signal Identification Wiki cache."
+)
 
 PROPERTIES = (
     "Frequencies",
@@ -45,12 +47,14 @@ PROPERTIES = (
     "Location",
     "Signal_description",
 )
-RANGE_ENDPOINTS_APART_HZ = 2_000_000  # two listed values further apart = a range
-RANGE_PAIR = 2
 MIN_TOLERANCE_HZ = 100_000  # sweep bins are coarse; don't demand an exact hit
 # Wideband entries (5G lists ~400 MHz) would otherwise "match" signals far away.
 MAX_BANDWIDTH_TOLERANCE_HZ = 10_000_000
 DESCRIPTION_CHARS = 240
+
+
+class RefreshError(ValueError):
+    """The wiki did not provide a complete catalog."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,8 +90,8 @@ def _ints(values: Iterable[Any]) -> list[int]:
             number = float(value)
         except TypeError, ValueError:
             continue
-        if math.isfinite(number) and number > 0:
-            out.append(round(number))
+        if math.isfinite(number) and (rounded := round(number)) > 0:
+            out.append(rounded)
     return out
 
 
@@ -103,14 +107,11 @@ def parse_entry(name: str, result: dict[str, Any]) -> SigEntry:
     highs = _ints(out.get("Frequency_max", []))
     min_hz = min(lows) if lows else (listed[0] if listed else None)
     max_hz = max(highs) if highs else (listed[-1] if listed else None)
-    is_range_only = (
-        len(listed) == RANGE_PAIR and listed[1] - listed[0] > RANGE_ENDPOINTS_APART_HZ
-    )
     widths = _ints(out.get("Bandwidth", []))
     return SigEntry(
         name=name,
         url=str(result.get("fullurl", "")),
-        freqs_hz=() if is_range_only else tuple(listed),
+        freqs_hz=tuple(listed),
         min_hz=min_hz,
         max_hz=max_hz,
         bandwidth_hz=max(widths) if widths else None,
@@ -127,7 +128,7 @@ def _http_get_json(url: str) -> dict[str, Any]:
         data = json.loads(response.read().decode("utf-8", errors="replace"))
     if not isinstance(data, dict):
         msg = "unexpected reply from sigidwiki"
-        raise TypeError(msg)
+        raise RefreshError(msg)
     return data
 
 
@@ -139,24 +140,62 @@ def _page_url(offset: int) -> str:
     )
 
 
+def _page_entries(data: dict[str, Any]) -> list[SigEntry]:
+    if "error" in data:
+        msg = f"sigidwiki API error: {data['error']}"
+        raise RefreshError(msg)
+    query = data.get("query")
+    results = query.get("results") if isinstance(query, dict) else None
+    if not isinstance(results, dict):
+        msg = "sigidwiki response is missing its query results"
+        raise RefreshError(msg)
+    entries = []
+    for name, result in results.items():
+        fields = result.get("printouts") if isinstance(result, dict) else None
+        if (
+            not isinstance(fields, dict)
+            or not isinstance(result.get("fullurl"), str)
+            or not result["fullurl"]
+            or any(not isinstance(fields.get(key, []), list) for key in PROPERTIES)
+        ):
+            msg = f"malformed sigidwiki result for {name!r}"
+            raise RefreshError(msg)
+        entries.append(parse_entry(name, result))
+    return entries
+
+
 def fetch_entries(
     fetch: Callable[[str], dict[str, Any]] = _http_get_json,
     pause_s: float = PAUSE_S,
 ) -> list[SigEntry]:
     """Download every signal from the wiki, a page at a time."""
-    entries: list[SigEntry] = []
-    offset: int | None = 0
+    entries: dict[str, SigEntry] = {}
+    offset = 0
     for _ in range(MAX_PAGES):
-        if offset is None:
-            break
         data = fetch(_page_url(offset))
-        results = data.get("query", {}).get("results", {}) or {}
-        entries += [parse_entry(name, r) for name, r in results.items()]
+        for entry in _page_entries(data):
+            if entry.name in entries:
+                msg = f"duplicate sigidwiki result for {entry.name!r}"
+                raise RefreshError(msg)
+            entries[entry.name] = entry
         next_offset = data.get("query-continue-offset")
-        offset = int(next_offset) if next_offset is not None else None
-        if offset is not None and pause_s:
+        if next_offset is None:
+            if not entries:
+                msg = "sigidwiki returned an empty catalog"
+                raise RefreshError(msg)
+            return sorted(entries.values(), key=lambda entry: entry.name)
+        if (
+            not str(next_offset).isascii()
+            or not str(next_offset).isdecimal()
+            or int(next_offset) <= offset
+        ):
+            msg = "sigidwiki pagination did not advance"
+            raise RefreshError(msg)
+        offset = int(next_offset)
+        if pause_s:
             time.sleep(pause_s)
-    return sorted(entries, key=lambda e: e.name)
+    msg = "sigidwiki pagination exceeded the page limit"
+    raise RefreshError(msg)
 
 
 def update(
@@ -168,40 +207,74 @@ def update(
     entries = fetch_entries(fetch, pause_s)
     cache.parent.mkdir(parents=True, exist_ok=True)
     payload = {
+        "version": CACHE_VERSION,
         "source": "https://www.sigidwiki.com (Signal Identification Wiki)",
         "note": "Downloaded for local lookups only; see each entry's url.",
         "fetched_at": utc_now(),
         "entries": [asdict(e) for e in entries],
     }
-    cache.write_text(json.dumps(payload))
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=cache.parent,
+            prefix=".sigidwiki-",
+            suffix=".tmp",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as output:
+            pending = Path(output.name)
+            json.dump(payload, output)
+        pending.replace(cache)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
     return len(entries)
 
 
 def _opt_int(value: object) -> int | None:
-    return int(value) if isinstance(value, (int, float)) else None
+    if value is not None and (type(value) is not int or value <= 0):
+        msg = "invalid number in the sigidwiki cache"
+        raise ValueError(msg)
+    return value
 
 
 def _from_cache(raw: dict[str, Any]) -> SigEntry:
+    freqs = raw["freqs_hz"]
+    if not isinstance(freqs, list) or any(
+        type(freq) is not int or freq <= 0 for freq in freqs
+    ):
+        msg = "invalid frequencies in the sigidwiki cache"
+        raise ValueError(msg)
+    text_fields = ("name", "url", "mode", "modulation", "location", "description")
+    if any(not isinstance(raw.get(field), str) for field in text_fields):
+        msg = "invalid metadata in the sigidwiki cache"
+        raise ValueError(msg)
     return SigEntry(
-        name=str(raw.get("name", "")),
-        url=str(raw.get("url", "")),
-        freqs_hz=tuple(_ints(raw.get("freqs_hz") or [])),
+        name=raw["name"],
+        url=raw["url"],
+        freqs_hz=tuple(freqs),
         min_hz=_opt_int(raw.get("min_hz")),
         max_hz=_opt_int(raw.get("max_hz")),
         bandwidth_hz=_opt_int(raw.get("bandwidth_hz")),
-        mode=str(raw.get("mode", "")),
-        modulation=str(raw.get("modulation", "")),
-        location=str(raw.get("location", "")),
-        description=str(raw.get("description", "")),
+        mode=raw["mode"],
+        modulation=raw["modulation"],
+        location=raw["location"],
+        description=raw["description"],
     )
 
 
 def load(cache: Path = DEFAULT_CACHE) -> list[SigEntry]:
-    """Read the local cache; empty if it has not been downloaded yet."""
-    if not cache.exists():
+    """Read a usable cache, or return an empty list when a refresh is needed."""
+    try:
+        raw = json.loads(cache.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("version") == CACHE_VERSION:
+            entries = raw["entries"]
+            if isinstance(entries, list) and all(isinstance(e, dict) for e in entries):
+                return [_from_cache(e) for e in entries]
+    except KeyError, OSError, ValueError:
         return []
-    raw = json.loads(cache.read_text())
-    return [_from_cache(e) for e in raw.get("entries", []) if isinstance(e, dict)]
+    return []
 
 
 def candidates(
@@ -213,13 +286,15 @@ def candidates(
     """Wiki entries that could explain a signal at ``freq_hz``, best first.
 
     Entries listing a frequency within tolerance come first, nearest first.
-    Entries whose range merely contains the signal follow, narrowest first,
-    since a 25 MHz-932 MHz range says little about any one signal.
+    Range-only entries containing the signal follow, narrowest first.
     """
     base_tolerance = max(MIN_TOLERANCE_HZ, width_hz / 2)
     near: list[Match] = []
     within: list[Match] = []
     for entry in entries:
+        if entry.name == "POCSAG":
+            # The catalog lists the outer bounds of several paging allocations.
+            continue
         span = (
             entry.max_hz - entry.min_hz
             if entry.min_hz is not None and entry.max_hz is not None
@@ -231,7 +306,9 @@ def candidates(
         if distance <= tolerance:
             near.append(Match(entry, "frequency", round(distance), span))
         elif (
-            entry.min_hz is not None
+            not entry.freqs_hz
+            and span > 0
+            and entry.min_hz is not None
             and entry.max_hz is not None
             and entry.min_hz <= freq_hz <= entry.max_hz
         ):
@@ -240,6 +317,13 @@ def candidates(
     within.sort(key=lambda m: (m.span_hz, m.entry.name))
     ranked = near + within
     return ranked if limit is None else ranked[:limit]
+
+
+def match_detail(match: Match) -> str:
+    """Explain the match in a CLI result or a report reference."""
+    if match.kind == "frequency":
+        return f"{match.distance_hz / 1e3:g} kHz from a listed frequency"
+    return f"inside its {match.span_hz / 1e6:g} MHz range"
 
 
 def describe(match: Match) -> dict[str, Any]:

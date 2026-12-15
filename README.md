@@ -128,7 +128,7 @@ soapy_power needs `--system-site-packages` so it can import Homebrew's SoapySDR 
 uv run sdr-sweeper ism                          # 5 min of rtl_433 on 433.92 MHz
 uv run sdr-sweeper ism -f 315M -f 433.92M -f 915M --hop 60 -t 900   # hop US ISM bands
 uv run sdr-sweeper sweep                        # one soapy_power pass, 24 MHz-1.7 GHz
-uv run sdr-sweeper sweep --engine rtl_power     # the same with rtl_power
+uv run sdr-sweeper sweep --engine rtl_power --bin 1M  # coarse sweep with rtl_power
 uv run sdr-sweeper sigid-update                 # download sigidwiki's signal list (once)
 uv run sdr-sweeper identify 433.92M             # likely band + sigidwiki candidates
 uv run sdr-sweeper report                       # devices, observations, strongest signals
@@ -137,9 +137,11 @@ sqlite3 data/sdr.db "SELECT * FROM devices ORDER BY packets DESC"
 
 - `ism` stores every packet rtl_433 decodes (`ism_events`, rolled up in the `devices` view).
 - `sweep` stores every bin (`sweep_bins`), then marks runs of bins at least 8 dB above the local noise floor as `signals`, each tagged with its likely US allocation.
-  - The default engine is soapy_power: Welch averaging, 25% crop of each hop's rolled-off edges, and constant detrend to cancel the DC spike at the center of every hop.
-  - `--engine rtl_power` remains available. Check its output for banding at hop edges (see the sweeper table above).
-- `identify` and `report` add candidates from the [Signal Identification Wiki](https://www.sigidwiki.com). Entries that list a nearby frequency rank first; entries whose range merely contains the signal follow, narrowest first. The wiki states no license, so its data is downloaded on request into `data/sigidwiki.json` and never committed.
+  - Soapy defaults to a requested 250 kHz bin width and 25% edge crop. At 2.4 MS/s its FFT rounding gives nominal 240 kHz bins and a 40% crop. It uses Welch averaging and constant detrending, which suppresses receiver DC and reduces sensitivity to real signals at and near each hop's center.
+  - Choose `--engine rtl_power` for coarse bins that leave Soapy fewer than two bins per hop. Check `rtl_power` output for banding at hop edges.
+  - New captures store both engines' timestamps in UTC. Soapy emits UTC, and `rtl_power` emits local time.
+- `identify` and `report` add candidates from the [Signal Identification Wiki](https://www.sigidwiki.com). Nearby listed frequencies rank first, followed by range-only matches in order of increasing width. Reports link to the original pages and show how each candidate matched.
+- `sigid-update` saves the generated `sigidwiki.json` cache beside the database selected by `--db` or `SDR_SWEEPER_DB`. Git ignores the cache. Run `sigid-update` again if upgrading from the original cache format. A failed refresh preserves the last complete cache.
 - Band tags and wiki candidates are hints, not identifications.
 - Raw CSVs and tool logs go to `raw/` next to the database.
 - Only one program can use the dongle at a time: stop AetherLink, SDR++ or GQRX before running these.
@@ -154,10 +156,12 @@ claude mcp add sdr-sweeper -s local -- uv run --directory "$PWD" sdr-sweeper --d
 
 | Tool | What it does |
 |---|---|
-| `schema`, `query` | Read the schema; run one read-only SQL statement (10 s limit) |
+| `schema`, `query` | Read the schema and run one read-only `SELECT` using common analytic functions (10 s query limit) |
 | `report` | The same summary as `sdr-sweeper report` |
-| `capture_ism`, `capture_sweep` | Run a capture and store the results |
+| `capture_ism`, `capture_sweep` | Run one capture at a time and store the results. Cancelling stops the radio program |
 | `record_observations` | Save findings from other tools, e.g. AetherLink aircraft keyed by `icao` |
 | `identify`, `update_sigidwiki` | Band + sigidwiki candidates; refresh the wiki cache |
 
 [AetherLink](https://github.com/N-Erickson/AetherLink-SDR-MCP) drives the radio live but keeps nothing. `record_observations` is how its aircraft, ships, pagers and ISM devices join the same history as everything else.
+
+`query` supports survey tables, views, and SQL schema metadata. Binary cells use `{"type":"blob","base64":"…"}`. The server upgrades pre-observations databases when it starts.

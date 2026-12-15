@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,15 @@ if TYPE_CHECKING:
     from sdr_sweeper.models import Bin, IsmEvent, Signal
 
 DEFAULT_DB = Path("data/sdr.db")
+_SCHEMA_OBJECTS = {
+    "runs",
+    "ism_events",
+    "devices",
+    "sweep_bins",
+    "signals",
+    "observations",
+    "observations_key",
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -100,25 +110,50 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def connect_read_only(path: Path) -> sqlite3.Connection:
+    """Open an existing survey without applying schema changes."""
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def prepare(path: Path) -> None:
+    """Initialize or upgrade a survey when its schema needs writing."""
+    if path.exists():
+        with closing(connect_read_only(path)) as conn:
+            present = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema")}
+        if present >= _SCHEMA_OBJECTS:
+            return
+    with closing(connect(path)):
+        pass
+
+
 def connect(path: Path | str = DEFAULT_DB) -> sqlite3.Connection:
     """Open (creating if needed) the database at ``path`` and apply the schema."""
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript(SCHEMA)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript(SCHEMA)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
-def start_run(conn: sqlite3.Connection, kind: str, params: dict[str, Any]) -> int:
+def start_run(
+    conn: sqlite3.Connection, kind: str, params: dict[str, Any], *, commit: bool = True
+) -> int:
     """Record the start of a capture and return its run id."""
     cur = conn.execute(
         "INSERT INTO runs (kind, started_at, params) VALUES (?, ?, ?)",
         (kind, utc_now(), json.dumps(params, sort_keys=True)),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     if cur.lastrowid is None:  # pragma: no cover - sqlite always sets it on INSERT
         msg = "SQLite did not return a row id for the new run"
         raise RuntimeError(msg)
@@ -130,13 +165,16 @@ def finish_run(
     run_id: int,
     status: str,
     note: str | None = None,
+    *,
+    commit: bool = True,
 ) -> None:
     """Mark a run as finished with ``status`` and an optional note."""
     conn.execute(
         "UPDATE runs SET ended_at = ?, status = ?, note = ? WHERE id = ?",
         (utc_now(), status, note, run_id),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def add_ism_event(conn: sqlite3.Connection, run_id: int, event: IsmEvent) -> None:
@@ -160,17 +198,24 @@ def add_ism_event(conn: sqlite3.Connection, run_id: int, event: IsmEvent) -> Non
     conn.commit()
 
 
-def add_bins(conn: sqlite3.Connection, run_id: int, bins: Iterable[Bin]) -> None:
+def add_bins(
+    conn: sqlite3.Connection, run_id: int, bins: Iterable[Bin], *, commit: bool = True
+) -> None:
     """Store the bins of one sweep."""
     conn.executemany(
         "INSERT INTO sweep_bins (run_id, ts, freq_hz, power_db) VALUES (?, ?, ?, ?)",
         ((run_id, b.ts, b.freq_hz, b.power_db) for b in bins),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def add_signals(
-    conn: sqlite3.Connection, run_id: int, signals: Iterable[Signal]
+    conn: sqlite3.Connection,
+    run_id: int,
+    signals: Iterable[Signal],
+    *,
+    commit: bool = True,
 ) -> None:
     """Store the signals detected in one sweep."""
     conn.executemany(
@@ -191,15 +236,18 @@ def add_signals(
             for s in signals
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
-def add_observations(
+def add_observations(  # noqa: PLR0913 - the row fields and transaction option
     conn: sqlite3.Connection,
     run_id: int,
     source: str,
     kind: str,
     items: Iterable[tuple[str | None, dict[str, Any]]],
+    *,
+    commit: bool = True,
 ) -> int:
     """Store ``(key, data)`` items found by another tool; return how many."""
     ts = utc_now()
@@ -212,5 +260,6 @@ def add_observations(
         " VALUES (?, ?, ?, ?, ?, ?)",
         rows,
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return len(rows)

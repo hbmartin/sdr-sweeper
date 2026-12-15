@@ -11,3 +11,5 @@ wheels/
 
 # Captured RF data (can be large; may reveal location)
 data/
+sigidwiki.json
+.sigidwiki-*.tmp
