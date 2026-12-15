@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import threading
+import time
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -18,6 +20,7 @@ from sdr_sweeper import cli, mcp_server, report, sigid, store, sweep, tools
 from sdr_sweeper.models import Bin
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import TextIO
 
 # --- sweep engines -----------------------------------------------------------
@@ -351,6 +354,12 @@ def test_query_reports_deadline(db: Path, monkeypatch: pytest.MonkeyPatch) -> No
             " WHERE i < 5) SELECT length(group_concat(printf('%.*c', 1024, i)))"
             " FROM n"
         ),
+        (
+            "SELECT length(printf('%s%s%s%s%s',"
+            " printf('%.*c', 1024, 'a'), printf('%.*c', 1024, 'b'),"
+            " printf('%.*c', 1024, 'c'), printf('%.*c', 1024, 'd'),"
+            " printf('%.*c', 1024, 'e')))"
+        ),
     ],
 )
 def test_query_caps_value_size(
@@ -391,27 +400,87 @@ def _call(function: str, argument: str, count: int) -> str:
 
 
 @pytest.mark.parametrize(
-    "function", ["coalesce", "concat", "json_array", "jsonb_array", "printf"]
+    ("function", "extra"),
+    [
+        ("coalesce", 1),
+        ("concat", 1),
+        ("json_array", 1),
+        ("json_object", 2),
+        ("printf", 1),
+    ],
 )
-def test_query_caps_function_arguments(db: Path, function: str) -> None:
-    with pytest.raises(ToolError, match="at most 16 arguments per function call"):
-        mcp_server.read_only_query(db, f"SELECT {_call(function, "'x'", 17)}")
+def test_query_caps_function_arguments(db: Path, function: str, extra: int) -> None:
+    cap = mcp_server.QUERY_MAX_FUNCTION_ARGS
+    sql = f"SELECT {_call(function, "'x'", cap + extra)}"
+    with pytest.raises(
+        ToolError, match=f"at most {cap} arguments per function call.*Nest or split"
+    ):
+        mcp_server.read_only_query(db, sql)
 
 
 def test_query_allows_function_arguments_up_to_cap(db: Path) -> None:
-    result = mcp_server.read_only_query(db, f"SELECT {_call('coalesce', "'x'", 16)}")
-    assert result["rows"] == [["x"]]
+    cap = mcp_server.QUERY_MAX_FUNCTION_ARGS
+    flat = mcp_server.read_only_query(db, f"SELECT {_call('coalesce', "'x'", cap)}")
+    assert flat["rows"] == [["x"]]
+    inner = _call("coalesce", "'x'", cap)
+    nested = mcp_server.read_only_query(
+        db, f"SELECT coalesce({', '.join(['NULL'] * (cap - 1))}, {inner})"
+    )
+    assert nested["rows"] == [["x"]]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT abs(1, 2)",
+        "SELECT * FROM json_each('[]', '$', 'x')",
+    ],
+    ids=["fixed-arity", "table-valued"],
+)
+def test_query_keeps_unrelated_arity_errors_unmodified(db: Path, sql: str) -> None:
+    with pytest.raises(ToolError) as exc_info:
+        mcp_server.read_only_query(db, sql)
+    assert "arguments per function call" not in str(exc_info.value)
 
 
 @pytest.mark.parametrize(
     "schema_sql",
     [
-        f"CREATE VIEW auxiliary_view AS SELECT {_call('coalesce', '1', 17)}",
-        f"CREATE INDEX auxiliary_index ON runs ({_call('coalesce', 'id', 17)})",
+        (
+            "CREATE VIEW auxiliary_view AS SELECT "
+            f"{_call('coalesce', '1', mcp_server.QUERY_MAX_FUNCTION_ARGS + 1)}"
+        ),
+        (
+            "CREATE INDEX auxiliary_index ON runs ("
+            f"{_call('coalesce', 'id', mcp_server.QUERY_MAX_FUNCTION_ARGS + 1)})"
+        ),
+        (
+            "CREATE TABLE auxiliary_wide ("
+            + ", ".join(f"c{n} INT" for n in range(mcp_server.QUERY_MAX_COLUMNS + 1))
+            + ")"
+        ),
+        (
+            "CREATE VIEW auxiliary_compound AS "
+            + " UNION ALL ".join(
+                ["SELECT 1"] * (mcp_server.QUERY_MAX_COMPOUND_SELECT + 1)
+            )
+        ),
+        (
+            "CREATE VIEW auxiliary_deep AS SELECT "
+            + "abs(" * (mcp_server.QUERY_MAX_EXPR_DEPTH + 1)
+            + "1"
+            + ")" * (mcp_server.QUERY_MAX_EXPR_DEPTH + 1)
+        ),
     ],
-    ids=["view", "expression-index"],
+    ids=[
+        "wide-view",
+        "wide-expression-index",
+        "wide-table",
+        "compound-view",
+        "deep-expression-view",
+    ],
 )
-def test_query_accepts_existing_schema_with_wider_function_calls(
+def test_query_accepts_existing_schema_exceeding_caller_limits(
     db: Path, schema_sql: str
 ) -> None:
     with closing(store.connect(db)) as conn:
@@ -421,8 +490,98 @@ def test_query_accepts_existing_schema_with_wider_function_calls(
     result = mcp_server.read_only_query(db, "SELECT kind FROM runs")
     assert result["rows"] == [["sweep"]]
 
-    with pytest.raises(ToolError, match="at most 16 arguments per function call"):
-        mcp_server.read_only_query(db, f"SELECT {_call('coalesce', "'x'", 17)}")
+    cap = mcp_server.QUERY_MAX_FUNCTION_ARGS
+    with pytest.raises(ToolError, match=f"at most {cap} arguments per function call"):
+        mcp_server.read_only_query(db, f"SELECT {_call('coalesce', "'x'", cap + 1)}")
+
+
+def test_query_reads_allowed_view_with_wider_function_call(db: Path) -> None:
+    cap = mcp_server.QUERY_MAX_FUNCTION_ARGS
+    with closing(store.connect(db)) as conn:
+        conn.execute("DROP VIEW devices")
+        conn.execute(
+            f"CREATE VIEW devices AS SELECT {_call('coalesce', "'ok'", cap + 1)} AS v"
+        )
+        conn.commit()
+
+    result = mcp_server.read_only_query(db, "SELECT v FROM devices")
+    assert result["rows"] == [["ok"]]
+
+
+def test_query_accepts_existing_view_ddl_over_value_limit(
+    db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    padding = " " * 4096
+    with closing(store.connect(db)) as conn:
+        conn.execute(f"CREATE VIEW auxiliary_large AS SELECT 1{padding}")
+        conn.commit()
+
+    monkeypatch.setattr(mcp_server, "MAX_VALUE_BYTES", 4096)
+    result = mcp_server.read_only_query(db, "SELECT kind FROM runs")
+    assert result["rows"] == [["sweep"]]
+
+
+def test_query_holds_schema_snapshot_across_concurrent_ddl(
+    db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cap = mcp_server.QUERY_MAX_FUNCTION_ARGS
+    real_authorizer = mcp_server.query_authorizer
+
+    def authorizer_with_concurrent_ddl(
+        conn: sqlite3.Connection,
+    ) -> Callable[[int, str | None, str | None, str | None, str | None], int]:
+        authorize = real_authorizer(conn)
+        with closing(store.connect(db)) as writer:
+            writer.execute(
+                "CREATE VIEW concurrent_wide_view AS SELECT "
+                f"{_call('coalesce', '1', cap + 1)}"
+            )
+            writer.commit()
+        return authorize
+
+    monkeypatch.setattr(mcp_server, "query_authorizer", authorizer_with_concurrent_ddl)
+    result = mcp_server.read_only_query(db, "SELECT kind FROM runs")
+    assert result["rows"] == [["sweep"]]
+
+
+def test_query_caps_sql_length(db: Path) -> None:
+    cap = mcp_server.QUERY_MAX_SQL_BYTES
+    sql = "SELECT 1" + " " * cap
+    with pytest.raises(ToolError, match=f"at most {cap} bytes of SQL") as exc_info:
+        mcp_server.read_only_query(db, sql)
+    assert "SQLite values and encoded records" not in str(exc_info.value)
+
+
+def test_query_caps_expression_depth(db: Path) -> None:
+    cap = mcp_server.QUERY_MAX_EXPR_DEPTH
+    ok_depth = cap - 1
+    ok_sql = "SELECT " + "abs(" * ok_depth + "1" + ")" * ok_depth
+    assert mcp_server.read_only_query(db, ok_sql)["rows"] == [[1]]
+
+    too_deep_sql = "SELECT " + "abs(" * (cap + 1) + "1" + ")" * (cap + 1)
+    with pytest.raises(ToolError, match=f"expression nesting depth to {cap}"):
+        mcp_server.read_only_query(db, too_deep_sql)
+
+
+def test_query_caps_compound_select(db: Path) -> None:
+    cap = mcp_server.QUERY_MAX_COMPOUND_SELECT
+    ok_sql = " UNION ALL ".join(["SELECT 1"] * cap)
+    assert len(mcp_server.read_only_query(db, ok_sql)["rows"]) == cap
+
+    too_many_sql = " UNION ALL ".join(["SELECT 1"] * (cap + 1))
+    with pytest.raises(ToolError, match=f"at most {cap} compound SELECT terms"):
+        mcp_server.read_only_query(db, too_many_sql)
+
+
+@pytest.mark.parametrize("operator", ["LIKE", "GLOB"])
+def test_query_caps_like_pattern_length(db: Path, operator: str) -> None:
+    cap = mcp_server.QUERY_MAX_LIKE_PATTERN_BYTES
+    ok_pattern = "a" * cap
+    ok_sql = f"SELECT 'a' {operator} '{ok_pattern}'"
+    assert mcp_server.read_only_query(db, ok_sql)["rows"] == [[0]]
+    too_long_pattern = "a" * (cap + 1)
+    with pytest.raises(ToolError, match=f"LIKE and GLOB patterns to {cap} bytes"):
+        mcp_server.read_only_query(db, f"SELECT 'a' {operator} '{too_long_pattern}'")
 
 
 @pytest.mark.parametrize(
@@ -512,10 +671,23 @@ def test_query_authorizer_gates_json_aggregates(
         assert authorize(sqlite3.SQLITE_FUNCTION, None, name, None, None) == (
             text_aggregate_decision
         )
-    for name in ("jsonb_group_array", "jsonb_group_object"):
+    for name in (
+        "jsonb_array",
+        "jsonb_object",
+        "jsonb_group_array",
+        "jsonb_group_object",
+    ):
         assert authorize(sqlite3.SQLITE_FUNCTION, None, name, None, None) == (
             sqlite3.SQLITE_DENY
         )
+
+
+@pytest.mark.parametrize(
+    "sql", ["SELECT jsonb_array(1)", "SELECT jsonb_object('a', 1)"]
+)
+def test_query_disables_jsonb_constructors(db: Path, sql: str) -> None:
+    with pytest.raises(ToolError, match="not authorized"):
+        mcp_server.read_only_query(db, sql)
 
 
 def test_query_authorizer_allows_only_survey_reads() -> None:
@@ -688,6 +860,36 @@ def test_server_exposes_expected_tools(db: Path, tmp_path: Path) -> None:
         "capture_ism",
         "capture_sweep",
     }
+
+
+def test_server_limits_concurrent_queries(
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_server, "QUERY_CONCURRENCY", 2)
+    guard = threading.Lock()
+    active = 0
+    peak = 0
+
+    def slow_query(_db: Path, _sql: str, _max_rows: int = 200) -> dict[str, Any]:
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.05)
+        with guard:
+            active -= 1
+        return {"columns": ["1"], "rows": [[1]], "truncated": False}
+
+    monkeypatch.setattr(mcp_server, "read_only_query", slow_query)
+    server = mcp_server.build_server(db, tmp_path / "raw", tmp_path / "sig.json")
+
+    async def run_batch() -> None:
+        await asyncio.gather(
+            *(server.call_tool("query", {"sql": "SELECT 1"}) for _ in range(5))
+        )
+
+    asyncio.run(run_batch())
+    assert peak == 2
 
 
 def test_schema_lists_every_table(db: Path) -> None:

@@ -30,14 +30,20 @@ if TYPE_CHECKING:
 
 MAX_ROWS = 1000
 QUERY_SECONDS = 10.0
+QUERY_CONCURRENCY = 4
 # SQLite applies this length limit to values and encoded records.
 MAX_VALUE_BYTES = 1 << 20
 # Leave room for overhead when a query materializes an imported record.
 MAX_IMPORT_RECORD_BYTES = MAX_VALUE_BYTES - 1024
 QUERY_MAX_COLUMNS = 100
-# Variadic functions (concat, json_array, jsonb_array, ...) build their whole
-# result before the length check, so cap arguments to bound that buffer.
+# Cap per-call argument fan-out (VDBE registers and variadic buffers).
 QUERY_MAX_FUNCTION_ARGS = 16
+# Bound SQLite compile-time work, nested expression registers, compound
+# queries, and LIKE/GLOB pattern sizes on submitted SQL.
+QUERY_MAX_SQL_BYTES = 64 << 10
+QUERY_MAX_EXPR_DEPTH = 32
+QUERY_MAX_COMPOUND_SELECT = 16
+QUERY_MAX_LIKE_PATTERN_BYTES = 1024
 # Text and blob bytes in one query result; later rows are dropped as truncated.
 QUERY_MAX_BYTES = 16 << 20
 MAX_ISM_SECONDS = 900
@@ -67,9 +73,8 @@ QUERY_FUNCTIONS = frozenset(
     string_agg substr substring sum time timediff total trim typeof unicode unixepoch
     unlikely upper json json_array json_array_length json_error_position json_extract
     json_insert json_object json_patch json_quote
-    json_remove json_replace json_set json_type json_valid jsonb jsonb_array
-    jsonb_extract jsonb_insert jsonb_object
-    jsonb_patch jsonb_remove jsonb_replace
+    json_remove json_replace json_set json_type json_valid jsonb
+    jsonb_extract jsonb_insert jsonb_patch jsonb_remove jsonb_replace
     jsonb_set -> ->>
     acos acosh asin asinh atan atan2 atanh ceil ceiling cos cosh degrees exp floor
     ln log log2 log10 mod pi pow power radians sin sinh sqrt tan tanh trunc
@@ -104,7 +109,8 @@ def query_authorizer(
     table_functions = QUERY_TABLE_FUNCTIONS.difference(row[0] for row in relations)
     allowed_tables = QUERY_TABLES | table_functions
     # SQLite 3.55 added a growth check for text JSON accumulators. JSONB
-    # accumulators can still grow beyond SQLITE_LIMIT_LENGTH before finalizing.
+    # array/object constructors and aggregates can still grow far beyond
+    # SQLITE_LIMIT_LENGTH before finalizing, so they stay disabled.
     allowed_functions = QUERY_FUNCTIONS
     if sqlite3.sqlite_version_info >= (3, 55, 0):
         allowed_functions |= {"json_group_array", "json_group_object"}
@@ -173,6 +179,64 @@ def _fetch_rows(cursor: sqlite3.Cursor, limit: int) -> tuple[list[Any], bool]:
     return rows, False
 
 
+def _apply_query_limits(conn: sqlite3.Connection) -> None:
+    """Apply per-connection SQLite resource limits to caller SQL."""
+    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, QUERY_MAX_COLUMNS)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_FUNCTION_ARG, QUERY_MAX_FUNCTION_ARGS)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, QUERY_MAX_SQL_BYTES)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, QUERY_MAX_EXPR_DEPTH)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, QUERY_MAX_COMPOUND_SELECT)
+    conn.setlimit(
+        sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, QUERY_MAX_LIKE_PATTERN_BYTES
+    )
+    conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+
+
+def _query_error_message(exc: sqlite3.Error) -> str:
+    """Format a SQLite query error with actionable limit guidance."""
+    msg = f"{type(exc).__name__}: {exc}"
+    code = getattr(exc, "sqlite_errorcode", None)
+    text = str(exc)
+    hint: str | None = None
+    if text in {"query string is too large", "statement too long"}:
+        hint = (
+            f"MCP queries allow at most {QUERY_MAX_SQL_BYTES} bytes of SQL."
+            " Shorten the statement or split it into smaller queries."
+        )
+    elif code == sqlite3.SQLITE_TOOBIG:
+        hint = (
+            f"SQLite values and encoded records are limited to {MAX_VALUE_BYTES}"
+            " bytes. Select fewer columns, omit oversized stored fields, or"
+            " reduce the size of computed values."
+        )
+    elif code == sqlite3.SQLITE_ERROR:
+        if text.startswith("too many arguments on function"):
+            hint = (
+                f"MCP queries allow at most {QUERY_MAX_FUNCTION_ARGS} arguments"
+                " per function call. Nest or split the call, use || for"
+                " concatenation, or combine JSON objects with json_patch."
+            )
+        elif text.startswith("Expression tree is too large"):
+            hint = (
+                f"MCP queries limit expression nesting depth to"
+                f" {QUERY_MAX_EXPR_DEPTH}. Simplify or split deeply nested"
+                " expressions."
+            )
+        elif text == "too many terms in compound SELECT":
+            hint = (
+                f"MCP queries allow at most {QUERY_MAX_COMPOUND_SELECT} compound"  # noqa: S608 - error hint, not SQL
+                " SELECT terms. Split the query or replace repeated UNION"
+                " branches with VALUES or IN."
+            )
+        elif text == "LIKE or GLOB pattern too complex":
+            hint = (
+                f"MCP queries limit LIKE and GLOB patterns to"
+                f" {QUERY_MAX_LIKE_PATTERN_BYTES} bytes. Use a shorter pattern."
+            )
+    return f"{msg}. {hint}" if hint else msg
+
+
 def read_only_query(db: Path, sql: str, max_rows: int = 200) -> dict[str, Any]:
     """Run one SQL statement against ``db`` without any way to modify it."""
     if not db.exists():
@@ -182,14 +246,13 @@ def read_only_query(db: Path, sql: str, max_rows: int = 200) -> dict[str, Any]:
     deadline = time.monotonic() + QUERY_SECONDS
     try:
         with closing(store.connect_read_only(db)) as conn:
-            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)
-            conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, QUERY_MAX_COLUMNS)
             conn.execute("PRAGMA query_only = ON")
             conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
-            # Load the stored schema on the same snapshot before limiting caller SQL.
+            # Start the read snapshot and load the stored schema via
+            # query_authorizer(conn)'s sqlite_schema read before limiting caller SQL.
             conn.execute("BEGIN DEFERRED")
             authorize = query_authorizer(conn)
-            conn.setlimit(sqlite3.SQLITE_LIMIT_FUNCTION_ARG, QUERY_MAX_FUNCTION_ARGS)
+            _apply_query_limits(conn)
             conn.set_authorizer(authorize)
             cursor = conn.execute(sql)
             if cursor.description is None:
@@ -198,19 +261,7 @@ def read_only_query(db: Path, sql: str, max_rows: int = 200) -> dict[str, Any]:
             columns = [d[0] for d in cursor.description]
             rows, truncated = _fetch_rows(cursor, limit)
     except sqlite3.Error as exc:
-        msg = f"{type(exc).__name__}: {exc}"
-        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_TOOBIG:
-            msg += (
-                f". SQLite values and encoded records are limited to {MAX_VALUE_BYTES}"
-                " bytes. Select fewer columns, omit oversized stored fields, or"
-                " reduce the size of computed values."
-            )
-        elif str(exc).startswith("too many arguments on function"):
-            msg += (
-                f". MCP queries allow at most {QUERY_MAX_FUNCTION_ARGS} arguments"
-                " per function call."
-            )
-        raise ToolError(msg) from exc
+        raise ToolError(_query_error_message(exc)) from exc
     return {
         "columns": columns,
         "rows": [[_json_cell(cell) for cell in row] for row in rows],
@@ -402,6 +453,7 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
 
     server = FastMCP("sdr-sweeper", instructions=INSTRUCTIONS, lifespan=lifespan)
     receiver = anyio.Lock()
+    query_limiter = anyio.CapacityLimiter(QUERY_CONCURRENCY)
 
     @server.tool()
     async def schema() -> str:
@@ -415,11 +467,15 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
         Results have up to 100 columns and 1000 rows. Text and blobs share a
         16 MiB budget before JSON encoding. Omitting a row sets truncated=true.
         A first row over the budget raises an error. SQLite limits individual
-        values and encoded records to 1 MiB. Submitted SQL can pass at most 16
-        arguments per function call. Text JSON aggregates require SQLite 3.55
-        or newer. JSONB aggregates are disabled.
+        values and encoded records to 1 MiB. Submitted SQL is capped at 64 KiB,
+        16 arguments per function call, expression depth 32, 16 compound SELECT
+        terms, and 1024-byte LIKE/GLOB patterns, with a 10-second deadline.
+        Text JSON aggregates require SQLite 3.55 or newer. JSONB array/object
+        constructors and aggregates are disabled.
         """
-        return await anyio.to_thread.run_sync(read_only_query, db, sql, max_rows)
+        return await anyio.to_thread.run_sync(
+            read_only_query, db, sql, max_rows, limiter=query_limiter
+        )
 
     @server.tool(name="report")
     async def report_tool(top: int = 25) -> str:
