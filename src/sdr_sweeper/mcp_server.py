@@ -10,6 +10,7 @@ AetherLink (aircraft, ships, pagers, ISM devices) can be saved with
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from base64 import b64encode
@@ -83,32 +84,49 @@ Band labels and wiki candidates are hints, not identifications.
 """
 
 
-def authorize_query(
-    action: int,
-    table: str | None,
-    column_or_function: str | None,
-    database: str | None,
-    _source: str | None,
-) -> int:
-    """Allow SELECTs on the survey relations and approved read-only functions."""
-    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE):
-        return sqlite3.SQLITE_OK
-    # COUNT(*) may report an empty column and omit the database name.
-    main_read = database == "main" or (database is None and column_or_function == "")
-    if (
-        action == sqlite3.SQLITE_READ
-        and (table in QUERY_TABLES or table in QUERY_TABLE_FUNCTIONS)
-        and main_read
-    ):
-        return sqlite3.SQLITE_OK
-    if action == sqlite3.SQLITE_FUNCTION and column_or_function in QUERY_FUNCTIONS:
-        return sqlite3.SQLITE_OK
-    return sqlite3.SQLITE_DENY
+def query_authorizer(
+    conn: sqlite3.Connection,
+) -> Callable[[int, str | None, str | None, str | None, str | None], int]:
+    """Authorize survey reads and built-in functions for this read snapshot."""
+    relations = conn.execute(
+        "SELECT lower(name) FROM main.sqlite_schema WHERE type IN ('table', 'view')"
+    )
+    table_functions = QUERY_TABLE_FUNCTIONS.difference(row[0] for row in relations)
+    allowed_tables = QUERY_TABLES | table_functions
+
+    def authorize(
+        action: int,
+        table: str | None,
+        column_or_function: str | None,
+        database: str | None,
+        _source: str | None,
+    ) -> int:
+        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE):
+            return sqlite3.SQLITE_OK
+        # COUNT(*) may report an empty column and omit the database name.
+        main_read = database == "main" or (
+            database is None and column_or_function == ""
+        )
+        if (
+            action == sqlite3.SQLITE_READ
+            and main_read
+            and table is not None
+            and table.lower() in allowed_tables
+        ):
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_FUNCTION and column_or_function in QUERY_FUNCTIONS:
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+    return authorize
 
 
 def _json_cell(value: object) -> object:
     if isinstance(value, bytes):
         return {"type": "blob", "base64": b64encode(value).decode("ascii")}
+    if isinstance(value, float) and not math.isfinite(value):
+        label = {"inf": "Infinity", "-inf": "-Infinity", "nan": "NaN"}[str(value)]
+        return {"type": "float", "value": label}
     return value
 
 
@@ -122,8 +140,10 @@ def read_only_query(db: Path, sql: str, max_rows: int = 200) -> dict[str, Any]:
     try:
         with closing(store.connect_read_only(db)) as conn:
             conn.execute("PRAGMA query_only = ON")
-            conn.set_authorizer(authorize_query)
             conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
+            # Keep the relation names and the user's statement on the same snapshot.
+            conn.execute("BEGIN DEFERRED")
+            conn.set_authorizer(query_authorizer(conn))
             cursor = conn.execute(sql)
             if cursor.description is None:
                 msg = "query expects one SELECT statement"
