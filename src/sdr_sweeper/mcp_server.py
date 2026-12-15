@@ -43,6 +43,10 @@ QUERY_TABLES = frozenset(
         "sqlite_schema",
     }
 )
+# Table-valued JSON functions; the authorizer reports them as table reads.
+QUERY_TABLE_FUNCTIONS = frozenset(
+    {"json_each", "json_tree", "jsonb_each", "jsonb_tree"}
+)
 QUERY_FUNCTIONS = frozenset(
     """\
     abs avg char coalesce concat concat_ws count cume_dist date datetime dense_rank
@@ -56,6 +60,9 @@ QUERY_FUNCTIONS = frozenset(
     jsonb_extract jsonb_group_array jsonb_group_object jsonb_insert jsonb_object
     jsonb_patch jsonb_remove jsonb_replace
     jsonb_set -> ->>
+    acos acosh asin asinh atan atan2 atanh ceil ceiling cos cosh degrees exp floor
+    ln log log2 log10 mod pi pow power radians sin sinh sqrt tan tanh trunc
+    random sqlite_version
 """.split()  # noqa: SIM905 - keep related SQLite functions together
 )
 
@@ -88,7 +95,11 @@ def authorize_query(
         return sqlite3.SQLITE_OK
     # COUNT(*) may report an empty column and omit the database name.
     main_read = database == "main" or (database is None and column_or_function == "")
-    if action == sqlite3.SQLITE_READ and table in QUERY_TABLES and main_read:
+    if (
+        action == sqlite3.SQLITE_READ
+        and (table in QUERY_TABLES or table in QUERY_TABLE_FUNCTIONS)
+        and main_read
+    ):
         return sqlite3.SQLITE_OK
     if action == sqlite3.SQLITE_FUNCTION and column_or_function in QUERY_FUNCTIONS:
         return sqlite3.SQLITE_OK

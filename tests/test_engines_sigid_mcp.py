@@ -363,6 +363,32 @@ def test_query_authorizer_allows_only_survey_reads() -> None:
         authorize(sqlite3.SQLITE_READ, "runs", "id", "temp", None)
         == sqlite3.SQLITE_DENY
     )
+    assert (
+        authorize(sqlite3.SQLITE_READ, "json_each", "key", "main", None)
+        == sqlite3.SQLITE_OK
+    )
+    assert (
+        authorize(sqlite3.SQLITE_READ, "pragma_table_info", "name", "main", None)
+        == sqlite3.SQLITE_DENY
+    )
+
+
+def test_query_allows_math_random_and_json_table_functions(db: Path) -> None:
+    mcp_server.save_observations(
+        db, "aetherlink", "aircraft", [{"icao": "A1B2C3", "altitude_ft": 35000}]
+    )
+    math_row = mcp_server.read_only_query(
+        db, "SELECT floor(1.5), pow(10, 2), log10(100), sqrt(4), sqlite_version()"
+    )["rows"][0]
+    assert math_row[:4] == [1.0, 100.0, 2.0, 2.0]
+    shuffled = mcp_server.read_only_query(db, "SELECT id FROM runs ORDER BY random()")
+    assert sorted(r[0] for r in shuffled["rows"]) == [1, 2]
+    keys = mcp_server.read_only_query(
+        db,
+        "SELECT j.key FROM observations, json_each(observations.data) AS j"
+        " ORDER BY j.key",
+    )
+    assert keys["rows"] == [["altitude_ft"], ["icao"]]
 
 
 def test_saved_observations_show_up_in_report(db: Path) -> None:

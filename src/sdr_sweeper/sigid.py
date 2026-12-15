@@ -4,6 +4,14 @@
 
 ``update`` downloads the catalog on request into a git-ignored local cache.
 Every match links back to its wiki page.
+
+Known limitation: every value in the wiki's ``Frequencies`` field is matched as
+an exact frequency, within tolerance. Range matching uses ``Frequency_min`` and
+``Frequency_max``, which the wiki currently leaves empty, so it seldom applies.
+About half the catalog lists just a band's two edges (Bluetooth: 2400 and
+2485 MHz), so those entries match only near the edges, not inside the band.
+POCSAG is skipped: its 25 and 932 MHz are the outer bounds of several paging
+allocations, not channels.
 """
 
 from __future__ import annotations
