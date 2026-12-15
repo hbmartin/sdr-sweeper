@@ -337,6 +337,84 @@ def test_query_reports_deadline(db: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        f"SELECT length(printf('%.*c', {mcp_server.MAX_VALUE_BYTES + 1}, 'x'))",
+        # Doubling with || needs no function, so the cap must not depend on them.
+        (
+            "WITH RECURSIVE r(s) AS (SELECT 'x' UNION ALL SELECT s || s FROM r)"
+            " SELECT max(length(s)) FROM r"
+        ),
+        (
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n"
+            " WHERE i < 1000) SELECT length(group_concat(printf('%.*c', 4096, i)))"
+            " FROM n"
+        ),
+    ],
+)
+def test_query_caps_value_size(db: Path, sql: str) -> None:
+    with pytest.raises(ToolError, match="limited to 1048576 bytes"):
+        mcp_server.read_only_query(db, sql)
+
+
+def test_query_reads_values_up_to_the_cap(db: Path) -> None:
+    cap = mcp_server.MAX_VALUE_BYTES
+    # SQLite reads stored values up to the cap; values it builds must stay under.
+    mcp_server.save_observations(db, "s", "k", [{"v": "x" * (cap - 9)}])
+    stored = mcp_server.read_only_query(db, "SELECT length(data) FROM observations")
+    assert stored["rows"] == [[cap]]
+    built = mcp_server.read_only_query(db, f"SELECT printf('%.*c', {cap - 1}, 'x')")
+    assert len(built["rows"][0][0]) == cap - 1
+
+
+def test_query_caps_result_columns(db: Path) -> None:
+    columns = ", ".join(str(n) for n in range(mcp_server.QUERY_MAX_COLUMNS + 1))
+    with pytest.raises(ToolError, match="too many columns"):
+        mcp_server.read_only_query(db, f"SELECT {columns}")
+
+
+def test_query_truncates_at_result_byte_budget(
+    db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_server, "QUERY_MAX_BYTES", 1000)
+    # Ten rows of 100 characters fill the budget exactly; the eleventh is dropped.
+    result = mcp_server.read_only_query(
+        db,
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n LIMIT 50)"
+        " SELECT x, printf('%.*c', 100, 'x') FROM n",
+    )
+    assert [row[0] for row in result["rows"]] == list(range(1, 11))
+    assert result["truncated"] is True
+    with pytest.raises(ToolError, match="one result row holds over 1000 bytes"):
+        mcp_server.read_only_query(db, "SELECT printf('%.*c', 1001, 'x')")
+
+
+@pytest.mark.parametrize(
+    ("field", "kwargs"),
+    [
+        ("items\\[1\\]", {"items": [{"icao": "A"}, {"blob": "x" * (1 << 20)}]}),
+        ("note", {"note": "n" * ((1 << 20) + 1)}),
+        ("source, kind or key_field", {"source": "s" * (1 << 20)}),
+    ],
+)
+def test_save_observations_refuses_values_query_cannot_read(
+    db: Path, field: str, kwargs: dict[str, Any]
+) -> None:
+    args: dict[str, Any] = {"source": "aetherlink", "kind": "aircraft", "items": []}
+    args |= kwargs
+    with pytest.raises(ToolError, match=f"^{field} is over"):
+        mcp_server.save_observations(
+            db,
+            args.pop("source"),
+            args.pop("kind"),
+            args.pop("items"),
+            **args,
+        )
+    runs = mcp_server.read_only_query(db, "SELECT COUNT(*) FROM runs")
+    assert runs["rows"] == [[1]]
+
+
+@pytest.mark.parametrize(
     "action", [sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_PRAGMA, sqlite3.SQLITE_UPDATE]
 )
 def test_query_authorizer_denies_non_query_operations(action: int) -> None:
