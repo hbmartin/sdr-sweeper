@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from sdr_sweeper.models import Bin, IsmEvent, Signal, SweepWindow
 
 DEFAULT_DB = Path("data/sdr.db")
+BUSY_TIMEOUT_S = 30.0
 MAX_IMPORT_RECORD_BYTES = (1 << 20) - 1024
 _SCHEMA_OBJECTS = {
     "runs",
@@ -149,7 +150,8 @@ def connect(path: Path | str = DEFAULT_DB) -> sqlite3.Connection:
     """Open (creating if needed) the database at ``path`` and apply the schema."""
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    # Wait out another writer's short transaction instead of failing at once.
+    conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_S)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")

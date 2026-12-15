@@ -11,10 +11,16 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from sdr_sweeper import cli, followup, ism, store, survey, survey_report, sweep, tools
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from sdr_sweeper.models import Bin, Signal
 
 VALID_ADSB = "*8D40621D58C382D690C8AC2863A7;"
 INVALID_ADSB = "*8D40621D58C382D690C8AC2863A6;"
@@ -125,6 +131,110 @@ def test_soapy_hop_timestamps_drive_detection_times(tmp_path: Path) -> None:
     (signal,) = data["signals"]
     assert signal["detection_times"] == ["2026-12-15T12:59:25Z"]
     assert (signal["seen"], signal["sampled"]) == (1, 2)
+
+
+def test_same_second_soapy_passes_stay_separate(tmp_path: Path) -> None:
+    path = tmp_path / "soapy.csv"
+    path.write_text(
+        "".join(_hop(second, 433_050_000, pad=False) for second in (24, 24, 25, 25))
+    )
+    with closing(store.connect(":memory:")) as conn:
+        result = survey.import_sweep(conn, path, tmp_path / "raw", engine="soapy_power")
+        data = survey_report.build(conn, result["run_id"], None)
+    assert result["windows"] == 4
+    assert [window["hop_count"] for window in data["windows"]] == [1, 1, 1, 1]
+    assert all(window["complete"] for window in data["windows"])
+
+
+def test_import_ignores_a_row_cut_off_mid_write(tmp_path: Path) -> None:
+    path = tmp_path / "growing.csv"
+    path.write_text(
+        _hop(24, 902_000_000)
+        + _hop(26, 902_000_000)
+        + "2026-12-15,12:59:28,902000000,902008000,1000,8,-76,-76,-76,-76,-7"
+    )
+    with closing(store.connect(":memory:")) as conn:
+        result = survey.import_sweep(conn, path, tmp_path / "raw", engine="rtl_power")
+        data = survey_report.build(conn, result["run_id"], None)
+    assert result["windows"] == 2
+    assert data["signals"] == []
+
+
+def test_import_commits_between_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "survey.db"
+    path = tmp_path / "saved.csv"
+    path.write_text(_hop(24, 902_000_000, 2) + _hop(26, 902_000_000, 2))
+    detect = sweep.find_signals
+    writes: list[int] = []
+
+    def find_signals(
+        bins: Sequence[Bin], settings: sweep.DetectSettings, *, bin_hz: float
+    ) -> list[Signal]:
+        # Another capture writing mid-import must not wait for the import.
+        with closing(sqlite3.connect(db, timeout=0)) as other:
+            writes.append(store.start_run(other, "ism", {}))
+        return detect(bins, settings, bin_hz=bin_hz)
+
+    monkeypatch.setattr(survey, "IMPORT_BATCH_SECONDS", 0)
+    monkeypatch.setattr(sweep, "find_signals", find_signals)
+    with closing(store.connect(db)) as conn:
+        result = survey.import_sweep(conn, path, tmp_path / "raw", engine="rtl_power")
+    assert result == {"run_id": 1, "windows": 2, "reused": False}
+    assert writes == [2, 3]
+
+
+def test_failed_import_leaves_a_record_and_can_be_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "saved.csv"
+    path.write_text(_hop(24, 902_000_000, 2) + _hop(26, 902_000_000, 2))
+    raw = tmp_path / "raw"
+    detect = sweep.find_signals
+    calls = 0
+
+    def fail_second(
+        bins: Sequence[Bin], settings: sweep.DetectSettings, *, bin_hz: float
+    ) -> list[Signal]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            msg = "disk full"
+            raise OSError(msg)
+        return detect(bins, settings, bin_hz=bin_hz)
+
+    with closing(store.connect(tmp_path / "survey.db")) as conn:
+        with monkeypatch.context() as patch:
+            patch.setattr(survey, "IMPORT_BATCH_SECONDS", 0)
+            patch.setattr(sweep, "find_signals", fail_second)
+            with pytest.raises(OSError, match="disk full"):
+                survey.import_sweep(conn, path, raw, engine="rtl_power")
+        assert [
+            tuple(row)
+            for row in conn.execute("SELECT id, status, note, import_key FROM runs")
+        ] == [(1, "failed", "disk full", None)]
+        for table in ("sweep_windows", "sweep_bins", "signals"):
+            assert not conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]  # noqa: S608
+        assert list(raw.iterdir()) == []
+        retry = survey.import_sweep(conn, path, raw, engine="rtl_power")
+    assert retry == {"run_id": 2, "windows": 2, "reused": False}
+
+
+def test_databases_sharing_a_raw_dir_both_import(tmp_path: Path) -> None:
+    path = tmp_path / "saved.csv"
+    path.write_text(_hop(24, 902_000_000, 2))
+    raw = tmp_path / "raw"
+    artifacts = []
+    for name in ("first.db", "second.db"):
+        with closing(store.connect(tmp_path / name)) as conn:
+            result = survey.import_sweep(conn, path, raw, engine="rtl_power")
+            assert result["run_id"] == 1
+            (run,) = survey_report.build(conn, 1, None)["runs"]
+            artifacts.append(Path(run["params"]["artifact"]))
+    assert artifacts[0] != artifacts[1]
+    assert all(item.read_bytes() == path.read_bytes() for item in artifacts)
+    assert sorted(raw.iterdir()) == sorted(artifacts)
 
 
 @pytest.mark.parametrize("second_status", ["ok", "failed", "interrupted"])
