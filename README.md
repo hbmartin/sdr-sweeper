@@ -167,7 +167,7 @@ To start a fresh survey, use a new path such as `--db "$PWD/data/v2/sdr.db"` in 
 
 [AetherLink](https://github.com/N-Erickson/AetherLink-SDR-MCP) drives the radio live but keeps nothing. `record_observations` is how its aircraft, ships, pagers and ISM devices join the same history as everything else.
 
-`query` supports survey tables, views, and SQL schema metadata. Binary cells use `{"type":"blob","base64":"…"}`. Non-finite numbers use `{"type":"float","value":"Infinity"}`, with `"-Infinity"` and `"NaN"` for the other values. SQL `NULL` is returned as JSON `null`. SQLite limits values and encoded records to 1 MiB, results to 100 columns, and function calls to 16 arguments. A SQLite progress handler checks a 10-second deadline.
+`query` supports survey tables, views, and SQL schema metadata. Binary cells use `{"type":"blob","base64":"…"}`. Non-finite numbers use `{"type":"float","value":"Infinity"}`, with `"-Infinity"` and `"NaN"` for the other values. SQL `NULL` is returned as JSON `null`. SQLite limits values and encoded records to 1 MiB and results to 100 columns. Submitted SQL can pass at most 16 arguments per function call. A SQLite progress handler checks a 10-second deadline.
 
 Results include up to `max_rows` rows (at most 1000). UTF-8 text and raw blob cells share a 16 MiB budget measured before JSON encoding. If either limit causes a row to be omitted, the result has `"truncated": true`. A first row that exceeds the byte budget raises an error. The server upgrades pre-observations databases when it starts.
 

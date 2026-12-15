@@ -184,12 +184,13 @@ def read_only_query(db: Path, sql: str, max_rows: int = 200) -> dict[str, Any]:
         with closing(store.connect_read_only(db)) as conn:
             conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)
             conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, QUERY_MAX_COLUMNS)
-            conn.setlimit(sqlite3.SQLITE_LIMIT_FUNCTION_ARG, QUERY_MAX_FUNCTION_ARGS)
             conn.execute("PRAGMA query_only = ON")
             conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
-            # Keep the relation names and the user's statement on the same snapshot.
+            # Load the stored schema on the same snapshot before limiting caller SQL.
             conn.execute("BEGIN DEFERRED")
-            conn.set_authorizer(query_authorizer(conn))
+            authorize = query_authorizer(conn)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_FUNCTION_ARG, QUERY_MAX_FUNCTION_ARGS)
+            conn.set_authorizer(authorize)
             cursor = conn.execute(sql)
             if cursor.description is None:
                 msg = "query expects one SELECT statement"
@@ -414,9 +415,9 @@ def build_server(db: Path, raw_dir: Path, sigid_cache: Path) -> FastMCP:  # noqa
         Results have up to 100 columns and 1000 rows. Text and blobs share a
         16 MiB budget before JSON encoding. Omitting a row sets truncated=true.
         A first row over the budget raises an error. SQLite limits individual
-        values and encoded records to 1 MiB. Function calls take at most 16
-        arguments. Text JSON aggregates require SQLite 3.55 or newer. JSONB
-        aggregates are disabled.
+        values and encoded records to 1 MiB. Submitted SQL can pass at most 16
+        arguments per function call. Text JSON aggregates require SQLite 3.55
+        or newer. JSONB aggregates are disabled.
         """
         return await anyio.to_thread.run_sync(read_only_query, db, sql, max_rows)
 
