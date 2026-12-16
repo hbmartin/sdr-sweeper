@@ -8,14 +8,17 @@ also looks where Homebrew and pipx put programs.
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
 import subprocess
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Lock
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -64,11 +67,50 @@ class CaptureCancelledError(Exception):
 def _lock_dir() -> Path:
     """Return a per-account directory that ignores TMPDIR and HOME overrides."""
     if os.name == "nt":  # pragma: no cover - Windows only
-        base = os.environ.get("LOCALAPPDATA")
-        return (Path(base) if base else Path.home()) / "sdr-sweeper"
+        return _windows_local_app_data() / "sdr-sweeper"
     import pwd  # noqa: PLC0415 - platform-specific module
 
-    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache" / "sdr-sweeper"
+    uid = os.getuid()
+    try:
+        account = pwd.getpwuid(uid)
+    except KeyError as exc:
+        msg = f"no account record for UID {uid}. Configure an account home directory."
+        raise OSError(msg) from exc
+    return Path(account.pw_dir) / ".cache" / "sdr-sweeper"
+
+
+def _windows_local_app_data() -> Path:
+    if sys.platform != "win32":
+        msg = "the Windows Local AppData folder is unavailable on this platform"
+        raise OSError(msg)
+    import ctypes  # noqa: PLC0415 - used only on Windows
+    from ctypes import wintypes  # noqa: PLC0415 - used only on Windows
+
+    # FOLDERID_LocalAppData, represented as a native Windows GUID.
+    folder_id = (ctypes.c_ubyte * 16).from_buffer_copy(
+        UUID("f1b32785-6fba-4fcf-9d55-7b8e7f157091").bytes_le
+    )
+    lookup = ctypes.WinDLL("shell32").SHGetKnownFolderPath
+    lookup.argtypes = (
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    )
+    lookup.restype = ctypes.c_long
+    free = ctypes.WinDLL("ole32").CoTaskMemFree
+    free.argtypes = (ctypes.c_void_p,)
+    free.restype = None
+    value = ctypes.c_wchar_p()
+    try:
+        result = lookup(folder_id, 0, None, ctypes.byref(value))
+        if result != 0 or not value.value:
+            hex_result = f"{result & 0xFFFFFFFF:08X}"
+            msg = f"cannot resolve Windows Local AppData (HRESULT 0x{hex_result})"
+            raise OSError(msg)
+        return Path(value.value)
+    finally:
+        free(ctypes.cast(value, ctypes.c_void_p))
 
 
 def receiver_lock_path() -> Path:
@@ -89,19 +131,32 @@ def receiver_lock_path() -> Path:
     return directory / "receiver.lock"
 
 
-def _lock_receiver(fd: int) -> None:
+def _lock_file(fd: int) -> None:
+    if os.name == "nt":  # pragma: no cover - Windows only
+        import msvcrt  # noqa: PLC0415 - platform-specific module
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl  # noqa: PLC0415 - platform-specific module
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@contextmanager
+def exclusive_file_lock(path: Path, busy_note: str) -> Generator[None]:
+    """Take a nonblocking OS lock on a persistent sidecar file."""
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
     try:
-        if os.name == "nt":  # pragma: no cover - Windows only
-            import msvcrt  # noqa: PLC0415 - platform-specific module
-
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl  # noqa: PLC0415 - platform-specific module
-
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        msg = "the receiver is busy with another sdr-sweeper capture"
-        raise OSError(msg) from exc
+        try:
+            _lock_file(fd)
+        except OSError as exc:
+            if exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}:
+                raise BlockingIOError(busy_note) from exc
+            raise
+        yield
+    finally:
+        os.close(fd)
 
 
 class CaptureProcess:
@@ -120,15 +175,15 @@ class CaptureProcess:
         if self._receiver_held:
             yield
             return
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(receiver_lock_path(), flags, 0o600)
-        try:
-            _lock_receiver(fd)
+        with exclusive_file_lock(
+            receiver_lock_path(),
+            "the receiver is busy with another sdr-sweeper capture",
+        ):
             self._receiver_held = True
-            yield
-        finally:
-            self._receiver_held = False
-            os.close(fd)
+            try:
+                yield
+            finally:
+                self._receiver_held = False
 
     def check_cancelled(self) -> None:
         """Stop capture work when cancellation has been requested."""

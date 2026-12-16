@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import sys
 from contextlib import closing
@@ -106,6 +107,54 @@ def test_stdio_upgrades_legacy_survey_before_first_query(tmp_path: Path) -> None
                 assert data["observations"][0]["capture_run_id"] == 1
 
     asyncio.run(exercise())
+
+
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: 0)() == 0, reason="requires POSIX file permissions"
+)
+def test_stdio_can_read_an_archive_without_the_latest_indexes(tmp_path: Path) -> None:
+    db = tmp_path / "archive.db"
+    with closing(store.connect(db)) as conn:
+        conn.executescript("""
+            DROP TABLE sweep_import_attempts;
+            DROP INDEX sweep_bins_window_freq;
+            DROP INDEX ism_events_run;
+            DROP INDEX observations_run;
+            CREATE INDEX sweep_bins_window ON sweep_bins(window_id);
+        """)
+        run = store.start_run(conn, "sweep", {})
+        store.finish_run(conn, run, "ok")
+    db.chmod(0o400)
+
+    async def exercise() -> None:
+        launch = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "sdr_sweeper.cli", "--db", str(db), "mcp"],
+        )
+        with anyio.fail_after(10):
+            async with (
+                stdio_client(launch) as (reader, writer),
+                ClientSession(reader, writer) as session,
+            ):
+                await session.initialize()
+                schema = await session.call_tool("schema", {})
+                assert not schema.isError
+                query = await session.call_tool("query", {"sql": "SELECT id FROM runs"})
+                assert not query.isError
+                assert query.structuredContent is not None
+                assert query.structuredContent["rows"] == [[run]]
+                report = await session.call_tool(
+                    "report", {"run_id": run, "format": "json"}
+                )
+                assert not report.isError
+                (content,) = report.content
+                assert isinstance(content, TextContent)
+                assert json.loads(content.text)["run_id"] == run
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        db.chmod(0o600)
 
 
 def test_stdio_query_encodes_nonfinite_numbers(tmp_path: Path) -> None:

@@ -28,16 +28,25 @@ MAX_IMPORT_RECORD_BYTES = (1 << 20) - 1024
 _MIGRATION_INDEXES = frozenset(
     {"runs_import_key", "sweep_bins_window_freq", "ism_events_run", "observations_run"}
 )
-_SCHEMA_OBJECTS = {
+_READ_SCHEMA_OBJECTS = {
     "runs",
     "ism_events",
     "devices",
     "sweep_bins",
     "signals",
     "observations",
-    "observations_key",
     "sweep_windows",
+}
+_SCHEMA_OBJECTS = {
+    *_READ_SCHEMA_OBJECTS,
+    "observations_key",
+    "sweep_import_attempts",
     *_MIGRATION_INDEXES,
+}
+_READ_SCHEMA_COLUMNS = {
+    "runs": {"parent_id"},
+    "sweep_bins": {"window_id"},
+    "signals": {"window_id"},
 }
 
 SCHEMA = """
@@ -63,6 +72,11 @@ CREATE TABLE IF NOT EXISTS sweep_windows (
     coverage    TEXT NOT NULL,
     complete    INTEGER NOT NULL DEFAULT 1,
     UNIQUE (run_id, ordinal)
+);
+
+CREATE TABLE IF NOT EXISTS sweep_import_attempts (
+    snapshot_path TEXT PRIMARY KEY NOT NULL,
+    run_id        INTEGER UNIQUE REFERENCES runs(id)
 );
 
 CREATE TABLE IF NOT EXISTS ism_events (
@@ -141,13 +155,25 @@ def connect_read_only(path: Path) -> sqlite3.Connection:
 
 def prepare(path: Path) -> None:
     """Initialize or upgrade a survey when its schema needs writing."""
+    readable = False
     if path.exists():
         with closing(connect_read_only(path)) as conn:
             present = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema")}
-        if present >= _SCHEMA_OBJECTS:
-            return
-    with closing(connect(path)):
-        pass
+            readable = present >= _READ_SCHEMA_OBJECTS and all(
+                required
+                <= {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                for table, required in _READ_SCHEMA_COLUMNS.items()
+            )
+            if readable and present >= _SCHEMA_OBJECTS:
+                return
+    try:
+        with closing(connect(path)):
+            pass
+    except sqlite3.OperationalError as exc:
+        # An extended SQLite result includes the primary code in its low byte.
+        error_code = getattr(exc, "sqlite_errorcode", 0)
+        if not readable or error_code & 0xFF != sqlite3.SQLITE_READONLY:
+            raise
 
 
 def connect(path: Path | str = DEFAULT_DB) -> sqlite3.Connection:
@@ -324,14 +350,10 @@ def add_signals(
         conn.commit()
 
 
-def add_window(
-    conn: sqlite3.Connection,
-    run_id: int,
-    ordinal: int,
-    window: SweepWindow,
-    signals: Iterable[Signal],
-) -> None:
-    """Store a window and its measurements inside the caller's transaction."""
+def add_window_metadata(
+    conn: sqlite3.Connection, run_id: int, ordinal: int, window: SweepWindow
+) -> int:
+    """Store window metadata in the caller's transaction and return its ID."""
     cursor = conn.execute(
         "INSERT INTO sweep_windows"
         " (run_id, ordinal, started_at, ended_at, bin_hz, hop_count, bin_count,"
@@ -352,6 +374,18 @@ def add_window(
     if window_id is None:  # pragma: no cover - SQLite assigns the row id
         msg = "SQLite did not return a sweep window id"
         raise RuntimeError(msg)
+    return window_id
+
+
+def add_window(
+    conn: sqlite3.Connection,
+    run_id: int,
+    ordinal: int,
+    window: SweepWindow,
+    signals: Iterable[Signal],
+) -> None:
+    """Store a window and its measurements inside the caller's transaction."""
+    window_id = add_window_metadata(conn, run_id, ordinal, window)
     add_bins(conn, run_id, window.bins, window_id=window_id, commit=False)
     add_signals(conn, run_id, signals, window_id=window_id, commit=False)
 
@@ -383,9 +417,16 @@ def add_observations(  # noqa: PLR0913 - the row fields and transaction option
 
 def require_run(conn: sqlite3.Connection, run_id: int, *kinds: str) -> None:
     """Check that a requested parent exists and has the expected role."""
-    row = conn.execute("SELECT kind FROM runs WHERE id = ?", (run_id,)).fetchone()
+    row = conn.execute(
+        "SELECT kind, EXISTS (SELECT 1 FROM sweep_import_attempts"
+        " WHERE run_id = runs.id) AS importing FROM runs WHERE id = ?",
+        (run_id,),
+    ).fetchone()
     if row is None or (kinds and row["kind"] not in kinds):
         msg = f"no {' or '.join(kinds) or 'capture'} run with id {run_id}"
+        raise ValueError(msg)
+    if row["importing"]:
+        msg = f"sweep import run {run_id} is pending. Link findings after it finishes."
         raise ValueError(msg)
 
 

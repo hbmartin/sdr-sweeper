@@ -10,8 +10,11 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 from collections import Counter
+from contextlib import suppress
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sdr_sweeper import store
@@ -26,7 +29,6 @@ from sdr_sweeper.tools import (
 if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Iterable
-    from pathlib import Path
     from typing import TextIO
 
 ADSB_HZ = 1_090_000_000
@@ -40,6 +42,7 @@ RTL_SDR_BLOCK_BYTES = 16 * 16384
 IQ_STOP_MARGIN_S = 30
 # Filesystems such as exFAT and FAT32 have no hard links.
 NO_LINK_ERRNOS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS})
+WIN_ERROR_INVALID_FUNCTION = 1  # CreateHardLinkW on filesystems such as exFAT
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,20 +72,26 @@ def _validate_capture(seconds: int, gain_db: float | None) -> None:
         raise ValueError(msg)
 
 
-def _publish(partial: Path, path: Path) -> None:
-    """Give a complete recording its final name without replacing a file."""
+def _publish(partial: Path, path: Path) -> Path:
+    """Publish a complete recording and return its collision-free path."""
     try:
         os.link(partial, path)
     except OSError as exc:
-        if exc.errno not in NO_LINK_ERRNOS:
+        if (
+            exc.errno not in NO_LINK_ERRNOS
+            and getattr(exc, "winerror", None) != WIN_ERROR_INVALID_FUNCTION
+        ):
             raise
-        if path.exists():
-            raise FileExistsError(
-                errno.EEXIST, "recording already exists", path
-            ) from exc
-        partial.rename(path)
-    else:
-        partial.unlink()
+        # The newly reserved directory gives rename a destination that is ours.
+        directory = Path(tempfile.mkdtemp(dir=path.parent, prefix=f"{path.stem}-"))
+        try:
+            return partial.rename(directory / path.name)
+        except BaseException:
+            with suppress(OSError):
+                directory.rmdir()
+            raise
+    partial.unlink()
+    return path
 
 
 def _record(
@@ -167,8 +176,7 @@ def capture_iq(
                 size = partial.stat().st_size
                 if code == 0 and size == 2 * settings.requested_samples:
                     os.truncate(partial, settings.expected_bytes)
-                    _publish(partial, path)
-                    artifact = path
+                    artifact = _publish(partial, path)
                     status = "ok"
                 elif note is None:
                     note = (

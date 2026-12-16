@@ -203,6 +203,8 @@ def _observations(
                 "data": {**data, "summary": row["model"], "evidence": "decoded packet"},
             }
         )
+    if limit is None:
+        return observations, len(observations)
     total = conn.execute(
         f"""{_RUNS_IN_SCOPE}
         SELECT (SELECT COUNT(*) FROM observations
@@ -230,6 +232,14 @@ def latest_run(conn: sqlite3.Connection) -> int:
 
 def build(conn: sqlite3.Connection, run_id: int, top: int | None) -> dict[str, Any]:
     """Summarize the requested run and all of its linked passes and findings."""
+    conn.execute("SAVEPOINT survey_report")
+    try:
+        return _build(conn, run_id, top)
+    finally:
+        conn.execute("RELEASE survey_report")
+
+
+def _build(conn: sqlite3.Connection, run_id: int, top: int | None) -> dict[str, Any]:
     runs = conn.execute(
         f"{_RUNS_IN_SCOPE}"  # noqa: S608 - fixed query
         " SELECT * FROM runs WHERE id IN (SELECT id FROM scope) ORDER BY id",
