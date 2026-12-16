@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import closing
@@ -156,6 +158,33 @@ def test_same_second_soapy_passes_stay_separate(tmp_path: Path) -> None:
     assert all(window["complete"] for window in data["windows"])
 
 
+def test_replay_uses_current_parser_instead_of_reusing_legacy_windows(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "soapy.csv"
+    path.write_text(_hop(24, 433_050_000, pad=False) * 2)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    legacy_key = json.dumps([digest, "soapy_power", "UTC", None, 8.0])
+    (merged_window,) = sweep.parse_windows(
+        path.read_text().splitlines(), engine="soapy_power", repeated=False
+    )
+    raw = tmp_path / "raw"
+    with closing(store.connect(tmp_path / "survey.db")) as conn:
+        old = store.start_run(conn, "sweep", {}, import_key=legacy_key)
+        store.add_window(conn, old, 1, merged_window, [])
+        store.finish_run(conn, old, "ok")
+        updated = survey.import_sweep(conn, path, raw, engine="soapy_power")
+        reused = survey.import_sweep(conn, path, raw, engine="soapy_power")
+        assert updated == {"run_id": 2, "windows": 2, "reused": False}
+        assert reused == {**updated, "reused": True}
+        assert len(survey_report.build(conn, old, None)["windows"]) == 1
+        assert (
+            conn.execute("SELECT COUNT(*) FROM sweep_import_attempts").fetchone()[0]
+            == 0
+        )
+    assert len(list(raw.glob("*/*.csv"))) == 1
+
+
 def test_import_ignores_a_row_cut_off_mid_write(tmp_path: Path) -> None:
     path = tmp_path / "growing.csv"
     path.write_text(
@@ -170,7 +199,7 @@ def test_import_ignores_a_row_cut_off_mid_write(tmp_path: Path) -> None:
     assert data["signals"] == []
 
 
-def test_import_commits_between_windows(
+def test_import_prepares_windows_outside_write_transactions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db = tmp_path / "survey.db"
@@ -187,12 +216,158 @@ def test_import_commits_between_windows(
             writes.append(store.start_run(other, "ism", {}))
         return detect(bins, settings, bin_hz=bin_hz)
 
-    monkeypatch.setattr(survey, "IMPORT_BATCH_SECONDS", 0)
     monkeypatch.setattr(sweep, "find_signals", find_signals)
     with closing(store.connect(db)) as conn:
         result = survey.import_sweep(conn, path, tmp_path / "raw", engine="rtl_power")
     assert result == {"run_id": 1, "windows": 2, "reused": False}
     assert writes == [2, 3]
+
+
+def test_large_import_window_is_written_in_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "saved.csv"
+    path.write_text(_hop(24, 902_000_000, 2))
+    db = tmp_path / "survey.db"
+    add_bins = store.add_bins
+    sizes = []
+
+    def write_chunk(
+        conn: sqlite3.Connection,
+        run_id: int,
+        bins: Sequence[Bin],
+        *,
+        window_id: int | None = None,
+        commit: bool = True,
+    ) -> None:
+        add_bins(conn, run_id, bins, window_id=window_id, commit=commit)
+        sizes.append(len(bins))
+        with closing(sqlite3.connect(db, timeout=0)) as other:
+            store.start_run(other, "ism", {})
+
+    monkeypatch.setattr(survey, "IMPORT_BATCH_ROWS", 3)
+    monkeypatch.setattr(store, "add_bins", write_chunk)
+    with closing(store.connect(db)) as conn:
+        result = survey.import_sweep(conn, path, tmp_path / "raw", engine="rtl_power")
+        data = survey_report.build(conn, result["run_id"], None)
+        (window,) = data["windows"]
+        assert window["bin_count"] == 8
+        assert data["total_signals"] == 1
+        assert conn.execute("SELECT COUNT(*) FROM sweep_bins").fetchone()[0] == 8
+    assert sizes == [3, 3, 2]
+
+
+_PAUSED_IMPORT = """\
+import sys
+from pathlib import Path
+from sdr_sweeper import cli, survey
+
+ready, *args = sys.argv[1:]
+write_batch = survey._write_batch
+survey.IMPORT_BATCH_WINDOWS = 1
+
+def pause_after_commit(*args):
+    write_batch(*args)
+    Path(ready).touch()
+    sys.stdin.read()
+
+survey._write_batch = pause_after_commit
+cli.main(args)
+"""
+
+
+def test_import_recovers_after_process_exits_and_serializes_other_imports(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = tmp_path / "saved.csv"
+    source.write_text(_hop(24, 902_000_000, 2) + _hop(26, 902_000_000, 2))
+    competing_source = tmp_path / "other.csv"
+    competing_source.write_text(_hop(28, 929_000_000))
+    db, raw, ready = (tmp_path / name for name in ("survey.db", "raw", "ready"))
+    options = ["--db", str(db), "--raw-dir", str(raw), "import-sweep"]
+    with subprocess.Popen(  # noqa: S603 - local test worker
+        [sys.executable, "-c", _PAUSED_IMPORT, str(ready), *options, str(source)],
+        stdin=subprocess.PIPE,
+    ) as child:
+        try:
+            deadline = time.monotonic() + 10
+            while (
+                not ready.exists()
+                and child.poll() is None
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            assert ready.exists()
+            with pytest.raises(SystemExit) as busy:
+                cli.main([*options, str(competing_source)])
+            assert busy.value.code == 2
+            assert "another CSV import is active" in capsys.readouterr().err
+            with closing(store.connect(db)) as conn:
+                conn.execute("PRAGMA busy_timeout = 0")
+                assert (
+                    conn.execute("SELECT COUNT(*) FROM sweep_bins").fetchone()[0] == 8
+                )
+                with pytest.raises(ValueError, match="sweep import run 1 is pending"):
+                    store.record_observations(
+                        conn, "external", "pager", [{}], capture_run_id=1
+                    )
+                assert store.start_run(conn, "ism", {}) == 2
+            (abandoned,) = raw.glob("*/*.csv")
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+
+    assert cli.main([*options, str(source)]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "run_id": 3,
+        "windows": 2,
+        "reused": False,
+    }
+    assert not abandoned.parent.exists()
+    assert len(list(raw.glob("*/*.csv"))) == 1
+    with closing(store.connect_read_only(db)) as conn:
+        assert conn.execute("SELECT status FROM runs WHERE id = 1").fetchone()[0] == (
+            "interrupted"
+        )
+        for table in ("sweep_windows", "sweep_bins", "signals"):
+            count = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE run_id = 1"  # noqa: S608 - fixed table names
+            ).fetchone()[0]
+            assert count == 0
+        assert (
+            conn.execute("SELECT COUNT(*) FROM sweep_import_attempts").fetchone()[0]
+            == 0
+        )
+
+
+def test_import_recovers_a_snapshot_interrupted_before_run_creation(
+    tmp_path: Path,
+) -> None:
+    raw = tmp_path / "old-raw"
+    staging = raw / "sweep-import-stopped"
+    staging.mkdir(parents=True)
+    partial = staging / f"{staging.name}.csv"
+    partial.write_text("partial data")
+    unrelated = staging / "notes.txt"
+    unrelated.write_text("keep")
+    source = tmp_path / "saved.csv"
+    source.write_text(_hop(24, 902_000_000))
+    with closing(store.connect(tmp_path / "survey.db")) as conn:
+        with conn:
+            conn.execute(
+                "INSERT INTO sweep_import_attempts (snapshot_path) VALUES (?)",
+                (str(partial),),
+            )
+        result = survey.import_sweep(
+            conn, source, tmp_path / "new-raw", engine="rtl_power"
+        )
+        assert result == {"run_id": 1, "windows": 1, "reused": False}
+        assert (
+            conn.execute("SELECT COUNT(*) FROM sweep_import_attempts").fetchone()[0]
+            == 0
+        )
+    assert not partial.exists()
+    assert unrelated.read_text() == "keep"
 
 
 def test_failed_import_leaves_a_record_and_can_be_retried(
@@ -244,7 +419,7 @@ def test_databases_sharing_a_raw_dir_both_import(tmp_path: Path) -> None:
             artifacts.append(Path(run["params"]["artifact"]))
     assert artifacts[0] != artifacts[1]
     assert all(item.read_bytes() == path.read_bytes() for item in artifacts)
-    assert sorted(raw.iterdir()) == sorted(artifacts)
+    assert sorted(raw.glob("*/*.csv")) == sorted(artifacts)
 
 
 @pytest.mark.parametrize("second_status", ["ok", "failed", "interrupted"])
@@ -386,9 +561,24 @@ def test_iq_stops_rtl_sdr_that_runs_past_its_duration(
     assert Path(result["artifact"]).name == "iq-1.partial.cu8"
 
 
-def test_iq_publishes_on_filesystems_without_hard_links(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("link_errno", "winerror", "status"),
+    [
+        (errno.ENOTSUP, None, "ok"),
+        (errno.EINVAL, 1, "ok"),
+        (errno.EEXIST, None, "failed"),
+        (errno.EINVAL, None, "failed"),
+    ],
+)
+def test_iq_publication_preserves_existing_recordings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    link_errno: int,
+    winerror: int | None,
+    status: str,
 ) -> None:
+    existing = tmp_path / "iq-1.cu8"
+    existing.write_bytes(b"original")
     executable = _program(
         tmp_path,
         "rtl_sdr",
@@ -398,17 +588,29 @@ def test_iq_publishes_on_filesystems_without_hard_links(
     monkeypatch.setattr(followup, "find_tool", lambda _name: executable)
 
     def no_links(*_args: object) -> None:
-        raise OSError(errno.ENOTSUP, "Operation not supported")
+        error = OSError(link_errno, "hard link error")
+        vars(error)["winerror"] = winerror
+        raise error
 
     monkeypatch.setattr(followup.os, "link", no_links)
     with closing(store.connect(":memory:")) as conn:
         result = followup.capture_iq(
             conn, tmp_path, followup.IQSettings(929_612_500, 1, 4)
         )
-    assert result["status"] == "ok"
-    assert Path(result["artifact"]) == tmp_path.resolve() / "iq-1.cu8"
-    assert Path(result["artifact"]).read_bytes() == bytes(8)
-    assert not (tmp_path / "iq-1.partial.cu8").exists()
+        stored = json.loads(conn.execute("SELECT params FROM runs").fetchone()[0])
+    assert result["status"] == status
+    artifact = Path(result["artifact"])
+    assert stored["artifact"] == str(artifact)
+    assert stored["bytes"] == 8
+    assert existing.read_bytes() == b"original"
+    assert artifact.read_bytes() == bytes(8)
+    partial = tmp_path.resolve() / "iq-1.partial.cu8"
+    if status == "ok":
+        assert artifact.parent.parent == existing.resolve().parent
+        assert artifact.name == existing.name
+        assert not partial.exists()
+    else:
+        assert artifact == partial
 
 
 def test_followup_report_links_adsb_weather_and_external_evidence(
@@ -563,7 +765,9 @@ def test_survey_report_lists_sigidwiki_candidates_and_bands(tmp_path: Path) -> N
     assert "== Signals per band ==" in text
 
 
-def test_run_report_caps_linked_observations(tmp_path: Path) -> None:
+def test_run_report_caps_linked_observations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     db = tmp_path / "survey.db"
     with closing(store.connect(db)) as conn:
         parent = store.start_run(conn, "survey", {})
@@ -596,3 +800,35 @@ def test_run_report_caps_linked_observations(tmp_path: Path) -> None:
     assert len(everything["observations"]) == 51
     assert "  46 more not shown (use --all-signals)" in report.render_capture(capped)
     assert "more not shown" not in report.render_capture(everything)
+    assert (
+        cli.main(["--db", str(db), "report", "--run-id", str(parent), "--top", "0"])
+        == 0
+    )
+    assert "51 more not shown (use --all-signals)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("limit", [None, 5])
+def test_run_report_uses_one_snapshot_while_packets_arrive(
+    tmp_path: Path, limit: int | None
+) -> None:
+    db = tmp_path / "survey.db"
+    event = IsmEvent(
+        "2026-12-15T00:00:00Z", "Weather", "1", None, 433.92, None, None, "{}"
+    )
+    with (
+        closing(store.connect(db)) as writer,
+        closing(store.connect_read_only(db)) as reader,
+    ):
+        parent = store.start_run(writer, "survey", {})
+        listener = store.start_run(writer, "ism", {}, parent_id=parent)
+        store.add_ism_event(writer, listener, event)
+
+        def add_packet(statement: str) -> None:
+            if "SELECT run_id, ts, model, device_id" in statement:
+                store.add_ism_event(writer, listener, event)
+
+        reader.set_trace_callback(add_packet)
+        data = survey_report.build(reader, parent, limit)
+        assert writer.execute("SELECT COUNT(*) FROM ism_events").fetchone()[0] == 2
+    assert data["total_observations"] == len(data["observations"]) == 1
+    assert "more not shown" not in report.render_capture(data)

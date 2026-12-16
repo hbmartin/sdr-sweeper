@@ -104,7 +104,7 @@ def _activity_lines(
 
 
 def _observation_lines(data: dict[str, Any]) -> list[str]:
-    if not data["observations"]:
+    if not data["total_observations"]:
         return []
     lines = ["", "== Linked observations =="]
     for item in data["observations"]:

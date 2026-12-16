@@ -10,13 +10,14 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import anyio
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
-from sdr_sweeper import cli, ism, mcp_server, store, sweep, tools
+from sdr_sweeper import cli, followup, ism, mcp_server, store, sweep, tools
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -192,6 +193,40 @@ def test_receiver_lock_path_ignores_tmpdir_and_home(
     assert from_shell == Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache/sdr-sweeper"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX account database")
+def test_capture_fails_cleanly_without_a_posix_account_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pwd  # noqa: PLC0415 - POSIX only
+
+    def missing_account(uid: int) -> None:
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", missing_account)
+    monkeypatch.setattr(tools, "_lock_dir", REAL_LOCK_DIR)
+    monkeypatch.setattr(followup, "find_tool", lambda _name: sys.executable)
+    with closing(store.connect(":memory:")) as conn:
+        result = followup.capture_iq(
+            conn, tmp_path, followup.IQSettings(929_612_500, 1, 4)
+        )
+        run = conn.execute("SELECT status, ended_at FROM runs").fetchone()
+    assert result["status"] == run["status"] == "failed"
+    assert run["ended_at"] is not None
+    assert "no account record for UID" in result["note"]
+
+
+def test_windows_receiver_path_uses_known_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app_data = tmp_path / "Local"
+    monkeypatch.setattr(tools, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(tools, "_windows_local_app_data", lambda: app_data)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "other"))
+    with_env = REAL_LOCK_DIR()
+    monkeypatch.delenv("LOCALAPPDATA")
+    assert with_env == REAL_LOCK_DIR() == app_data / "sdr-sweeper"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
 @pytest.mark.parametrize("unsafe", ["writable", "symlink"])
 def test_receiver_refuses_lock_directory_others_control(
@@ -220,6 +255,7 @@ def test_second_capture_process_finds_the_receiver_busy() -> None:
             tools.CaptureProcess().receiver(),
         ):
             pass
-        assert oct(tools.receiver_lock_path().stat().st_mode & 0o777) == "0o600"
+        if sys.platform != "win32":
+            assert oct(tools.receiver_lock_path().stat().st_mode & 0o777) == "0o600"
     with tools.CaptureProcess().receiver():
         pass

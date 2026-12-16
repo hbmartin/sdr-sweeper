@@ -145,7 +145,7 @@ sqlite3 data/sdr.db "SELECT * FROM devices ORDER BY packets DESC"
 - `sigid-update` saves the generated `sigidwiki.json` cache beside the database selected by `--db` or `SDR_SWEEPER_DB`. Git ignores the cache. Run `sigid-update` again if upgrading from the original cache format. A failed refresh preserves the last complete cache.
 - Band tags and wiki candidates are hints, not identifications.
 - Recordings and tool logs go to `raw/` next to the database.
-- Only one program can use the dongle at a time: stop AetherLink, SDR++ or GQRX before running these. sdr-sweeper's own CLI and MCP captures share a lock in `~/.cache/sdr-sweeper`, so a second capture reports that the receiver is busy.
+- Only one program can use the dongle at a time. Stop AetherLink, SDR++ or GQRX before running these. The CLI and MCP share a receiver lock under `~/.cache/sdr-sweeper` on POSIX or the account's Local AppData folder on Windows. Restart running MCP servers after upgrading so both use the current lock location.
 
 ### Survey activity and follow-up captures
 
@@ -155,7 +155,9 @@ uv run sdr-sweeper survey --range 902M:941M:2500 --range 433.05M:434.79M:5k --pa
 uv run sdr-sweeper report --run-id 1 --all-signals --format json
 ```
 
-`import-sweep` preserves each measurement window and saves a copy of the CSV. An identical file imported with the same engine, time zone and threshold returns the existing run ID. Specify the time zone of the machine that recorded an `rtl_power` file when it differs from yours. Soapy timestamps are UTC.
+`import-sweep` preserves each measurement window and saves a private copy of the CSV under `raw/`. An identical file imported with the same parser version, engine, time zone and threshold returns the existing run ID. Replaying a CSV parsed by an older version creates a new run. Specify the time zone of the machine that recorded an `rtl_power` file when it differs from yours. Soapy timestamps are UTC.
+
+One CSV import can run per database. Live captures and reports can continue during the import. If a second import reports that the database already has an active import, retry after it finishes. The next import also cleans up partial measurements and the private CSV snapshot from a stopped importer. Link follow-up captures or findings after the import finishes.
 
 `survey` repeats each requested range. `--verify` adds one pass per range with a shifted lower edge and up to 10 dB less gain. If a survey stops partway through, its completed passes remain available under the survey run ID.
 
@@ -170,7 +172,7 @@ uv run sdr-sweeper capture-adsb --seconds 45 --survey-run-id 1
 uv run sdr-sweeper record-observations findings.json --source my-decoder --kind pager --capture-run-id 2
 ```
 
-I/Q recordings use interleaved unsigned 8-bit samples (`.cu8`). ADS-B captures retain the raw frames and count checksum-valid DF17/18 frames and distinct addresses. The survey report includes decoded `rtl_433` packets and linked external findings, up to `--top` of them. `--all-signals` lists them all. For P25, DMR or FLEX, use an external decoder on the recording and import a JSON array of findings. Each finding can include `frequency_hz`, `protocol`, `summary`, `evidence` and `reference` fields.
+I/Q recordings use interleaved unsigned 8-bit samples (`.cu8`). Use the artifact path returned by the capture. On filesystems without hard links, the completed recording uses its own directory under `raw/`. ADS-B captures retain the raw frames and count checksum-valid DF17/18 frames and distinct addresses. The survey report includes decoded `rtl_433` packets and linked external findings, up to `--top` of them. `--all-signals` lists them all. For P25, DMR or FLEX, use an external decoder on the recording and import a JSON array of findings. Each finding can include `frequency_hz`, `protocol`, `summary`, `evidence` and `reference` fields.
 
 ## 5. Claude's view: the MCP server
 
