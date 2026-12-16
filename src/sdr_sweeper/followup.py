@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import re
@@ -33,6 +34,12 @@ ADSB_FRAME = re.compile(r"\*([0-9a-fA-F]{28});")
 MODE_S_POLYNOMIAL = 0x1FFF409
 MODE_S_CRC_BITS = 24
 RTL_UINT32_MAX = (1 << 32) - 1
+# rtl_sdr writes 16 x 16 KiB blocks and treats an exact-multiple count reaching
+# zero as "no limit", so such requests would never stop on their own.
+RTL_SDR_BLOCK_BYTES = 16 * 16384
+IQ_STOP_MARGIN_S = 30
+# Filesystems such as exFAT and FAT32 have no hard links.
+NO_LINK_ERRNOS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS})
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,11 +56,63 @@ class IQSettings:
         """Two unsigned bytes per complex sample."""
         return 2 * self.seconds * self.sample_rate
 
+    @property
+    def requested_samples(self) -> int:
+        """Ask for one extra sample when rtl_sdr would otherwise never stop."""
+        extra = self.expected_bytes % RTL_SDR_BLOCK_BYTES == 0
+        return self.seconds * self.sample_rate + extra
+
 
 def _validate_capture(seconds: int, gain_db: float | None) -> None:
     if seconds <= 0 or (gain_db is not None and not math.isfinite(gain_db)):
         msg = "duration must be positive and gain must be finite"
         raise ValueError(msg)
+
+
+def _publish(partial: Path, path: Path) -> None:
+    """Give a complete recording its final name without replacing a file."""
+    try:
+        os.link(partial, path)
+    except OSError as exc:
+        if exc.errno not in NO_LINK_ERRNOS:
+            raise
+        if path.exists():
+            raise FileExistsError(
+                errno.EEXIST, "recording already exists", path
+            ) from exc
+        partial.rename(path)
+    else:
+        partial.unlink()
+
+
+def _record(
+    executable: str,
+    settings: IQSettings,
+    partial: Path,
+    log_path: Path,
+    control: CaptureProcess,
+) -> tuple[int | None, str | None]:
+    """Run rtl_sdr into ``partial``; return its exit code or a timeout note."""
+    argv = [
+        executable,
+        "-f",
+        str(settings.frequency_hz),
+        "-s",
+        str(settings.sample_rate),
+        "-n",
+        str(settings.requested_samples),
+    ]
+    if settings.gain_db is not None:
+        argv += ["-g", str(settings.gain_db)]
+    limit = settings.seconds + IQ_STOP_MARGIN_S
+    with (
+        log_path.open("x") as log,
+        control.open([*argv, str(partial)], stdout=log, stderr=log) as child,
+    ):
+        try:
+            return child.wait(timeout=limit), None
+        except subprocess.TimeoutExpired:
+            return None, f"rtl_sdr did not stop after {limit} s"
 
 
 def _finish(
@@ -79,7 +138,7 @@ def capture_iq(
     _validate_capture(settings.seconds, settings.gain_db)
     if not (
         0 < settings.frequency_hz <= RTL_UINT32_MAX
-        and 0 < settings.expected_bytes <= RTL_UINT32_MAX
+        and 0 < 2 * settings.requested_samples <= RTL_UINT32_MAX
     ):
         msg = "frequency and sample count must fit rtl_sdr's unsigned 32-bit limits"
         raise ValueError(msg)
@@ -103,35 +162,19 @@ def capture_iq(
                 raw_dir.mkdir(parents=True, exist_ok=True)
                 partial.touch(exist_ok=False)
                 artifact = partial
-                argv = [
-                    executable,
-                    "-f",
-                    str(settings.frequency_hz),
-                    "-s",
-                    str(settings.sample_rate),
-                    "-n",
-                    str(settings.seconds * settings.sample_rate),
-                ]
-                if settings.gain_db is not None:
-                    argv += ["-g", str(settings.gain_db)]
-                with (
-                    log_path.open("x") as log,
-                    control.open(
-                        [*argv, str(partial)], stdout=log, stderr=log
-                    ) as child,
-                ):
-                    code = child.wait()
+                code, note = _record(executable, settings, partial, log_path, control)
                 control.check_cancelled()
                 size = partial.stat().st_size
-                if code == 0 and size == settings.expected_bytes:
-                    os.link(partial, path)
+                if code == 0 and size == 2 * settings.requested_samples:
+                    os.truncate(partial, settings.expected_bytes)
+                    _publish(partial, path)
                     artifact = path
-                    partial.unlink()
                     status = "ok"
-                else:
+                elif note is None:
                     note = (
                         f"rtl_sdr exited {code}, captured {size}/"
-                        f"{settings.expected_bytes} bytes: {log_summary(log_path)}"
+                        f"{2 * settings.requested_samples} bytes:"
+                        f" {log_summary(log_path)}"
                     )
     except CaptureCancelledError, KeyboardInterrupt:
         status = "interrupted"

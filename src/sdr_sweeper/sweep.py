@@ -152,6 +152,17 @@ def _merge_bins(hops: Iterable[_Hop]) -> list[Bin]:
     ]
 
 
+def complete_lines(lines: Iterable[str]) -> Iterator[str]:
+    """Yield the lines of a file, dropping a final row cut off mid-write.
+
+    Both engines end every row with a newline, so a last line without one is
+    a snapshot of a row still being written, and its last value may be cut.
+    """
+    for line in lines:
+        if line.endswith("\n"):
+            yield line
+
+
 def parse_csv(lines: Iterable[str], *, engine: str = "rtl_power") -> list[Bin]:
     """Parse one pass, averaging bins that overlap between tuning hops."""
     return _merge_bins(_hops(lines, engine))
@@ -193,9 +204,10 @@ def parse_windows(
     for hop in _hops(lines, engine, zone):
         if repeated and pending:
             previous = pending[-1]
-            if hop.low < previous.low or (
-                hop.ts != previous.ts
-                and (engine == "rtl_power" or hop.low == previous.low)
+            # Hops rise within a pass, so a repeated or lower start begins the
+            # next one. rtl_power also stamps every hop of a pass alike.
+            if hop.low <= previous.low or (
+                engine == "rtl_power" and hop.ts != previous.ts
             ):
                 yield _window(pending)
                 pending = []

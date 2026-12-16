@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Lock
@@ -61,6 +61,34 @@ class CaptureCancelledError(Exception):
     """A capture was cancelled by its caller."""
 
 
+def _lock_dir() -> Path:
+    """Return a per-account directory that ignores TMPDIR and HOME overrides."""
+    if os.name == "nt":  # pragma: no cover - Windows only
+        base = os.environ.get("LOCALAPPDATA")
+        return (Path(base) if base else Path.home()) / "sdr-sweeper"
+    import pwd  # noqa: PLC0415 - platform-specific module
+
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache" / "sdr-sweeper"
+
+
+def receiver_lock_path() -> Path:
+    """Create the private lock directory and return the receiver lock file."""
+    directory = _lock_dir()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if os.name != "nt" and (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        msg = (
+            f"unsafe receiver lock directory {directory}: it must be a directory"
+            " you own that others cannot write to"
+        )
+        raise OSError(msg)
+    return directory / "receiver.lock"
+
+
 def _lock_receiver(fd: int) -> None:
     try:
         if os.name == "nt":  # pragma: no cover - Windows only
@@ -92,10 +120,8 @@ class CaptureProcess:
         if self._receiver_held:
             yield
             return
-        uid = os.getuid() if hasattr(os, "getuid") else "local"
-        path = Path(tempfile.gettempdir()) / f"sdr-sweeper-{uid}.lock"
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags, 0o600)
+        fd = os.open(receiver_lock_path(), flags, 0o600)
         try:
             _lock_receiver(fd)
             self._receiver_held = True

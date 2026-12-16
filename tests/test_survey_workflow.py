@@ -4,15 +4,33 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
-from sdr_sweeper import cli, followup, ism, store, survey, survey_report, sweep, tools
+from sdr_sweeper import (
+    cli,
+    followup,
+    ism,
+    report,
+    sigid,
+    store,
+    survey,
+    survey_report,
+    sweep,
+    tools,
+)
+from sdr_sweeper.models import Bin, IsmEvent, Signal, SweepWindow
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 VALID_ADSB = "*8D40621D58C382D690C8AC2863A7;"
 INVALID_ADSB = "*8D40621D58C382D690C8AC2863A6;"
@@ -125,6 +143,110 @@ def test_soapy_hop_timestamps_drive_detection_times(tmp_path: Path) -> None:
     assert (signal["seen"], signal["sampled"]) == (1, 2)
 
 
+def test_same_second_soapy_passes_stay_separate(tmp_path: Path) -> None:
+    path = tmp_path / "soapy.csv"
+    path.write_text(
+        "".join(_hop(second, 433_050_000, pad=False) for second in (24, 24, 25, 25))
+    )
+    with closing(store.connect(":memory:")) as conn:
+        result = survey.import_sweep(conn, path, tmp_path / "raw", engine="soapy_power")
+        data = survey_report.build(conn, result["run_id"], None)
+    assert result["windows"] == 4
+    assert [window["hop_count"] for window in data["windows"]] == [1, 1, 1, 1]
+    assert all(window["complete"] for window in data["windows"])
+
+
+def test_import_ignores_a_row_cut_off_mid_write(tmp_path: Path) -> None:
+    path = tmp_path / "growing.csv"
+    path.write_text(
+        _hop(24, 902_000_000)
+        + _hop(26, 902_000_000)
+        + "2026-12-15,12:59:28,902000000,902008000,1000,8,-76,-76,-76,-76,-7"
+    )
+    with closing(store.connect(":memory:")) as conn:
+        result = survey.import_sweep(conn, path, tmp_path / "raw", engine="rtl_power")
+        data = survey_report.build(conn, result["run_id"], None)
+    assert result["windows"] == 2
+    assert data["signals"] == []
+
+
+def test_import_commits_between_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "survey.db"
+    path = tmp_path / "saved.csv"
+    path.write_text(_hop(24, 902_000_000, 2) + _hop(26, 902_000_000, 2))
+    detect = sweep.find_signals
+    writes: list[int] = []
+
+    def find_signals(
+        bins: Sequence[Bin], settings: sweep.DetectSettings, *, bin_hz: float
+    ) -> list[Signal]:
+        # Another capture writing mid-import must not wait for the import.
+        with closing(sqlite3.connect(db, timeout=0)) as other:
+            writes.append(store.start_run(other, "ism", {}))
+        return detect(bins, settings, bin_hz=bin_hz)
+
+    monkeypatch.setattr(survey, "IMPORT_BATCH_SECONDS", 0)
+    monkeypatch.setattr(sweep, "find_signals", find_signals)
+    with closing(store.connect(db)) as conn:
+        result = survey.import_sweep(conn, path, tmp_path / "raw", engine="rtl_power")
+    assert result == {"run_id": 1, "windows": 2, "reused": False}
+    assert writes == [2, 3]
+
+
+def test_failed_import_leaves_a_record_and_can_be_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "saved.csv"
+    path.write_text(_hop(24, 902_000_000, 2) + _hop(26, 902_000_000, 2))
+    raw = tmp_path / "raw"
+    detect = sweep.find_signals
+    calls = 0
+
+    def fail_second(
+        bins: Sequence[Bin], settings: sweep.DetectSettings, *, bin_hz: float
+    ) -> list[Signal]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            msg = "disk full"
+            raise OSError(msg)
+        return detect(bins, settings, bin_hz=bin_hz)
+
+    with closing(store.connect(tmp_path / "survey.db")) as conn:
+        with monkeypatch.context() as patch:
+            patch.setattr(survey, "IMPORT_BATCH_SECONDS", 0)
+            patch.setattr(sweep, "find_signals", fail_second)
+            with pytest.raises(OSError, match="disk full"):
+                survey.import_sweep(conn, path, raw, engine="rtl_power")
+        assert [
+            tuple(row)
+            for row in conn.execute("SELECT id, status, note, import_key FROM runs")
+        ] == [(1, "failed", "disk full", None)]
+        for table in ("sweep_windows", "sweep_bins", "signals"):
+            assert not conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]  # noqa: S608
+        assert list(raw.iterdir()) == []
+        retry = survey.import_sweep(conn, path, raw, engine="rtl_power")
+    assert retry == {"run_id": 2, "windows": 2, "reused": False}
+
+
+def test_databases_sharing_a_raw_dir_both_import(tmp_path: Path) -> None:
+    path = tmp_path / "saved.csv"
+    path.write_text(_hop(24, 902_000_000, 2))
+    raw = tmp_path / "raw"
+    artifacts = []
+    for name in ("first.db", "second.db"):
+        with closing(store.connect(tmp_path / name)) as conn:
+            result = survey.import_sweep(conn, path, raw, engine="rtl_power")
+            assert result["run_id"] == 1
+            (run,) = survey_report.build(conn, 1, None)["runs"]
+            artifacts.append(Path(run["params"]["artifact"]))
+    assert artifacts[0] != artifacts[1]
+    assert all(item.read_bytes() == path.read_bytes() for item in artifacts)
+    assert sorted(raw.iterdir()) == sorted(artifacts)
+
+
 @pytest.mark.parametrize("second_status", ["ok", "failed", "interrupted"])
 def test_live_survey_keeps_completed_children(
     tmp_path: Path,
@@ -208,6 +330,87 @@ def test_iq_records_artifact_length_and_status(
     assert artifact.name == ("iq-2.cu8" if samples == 8 else "iq-2.partial.cu8")
 
 
+# Mirrors osmocom rtl_sdr.c: a count that reaches exactly zero means "no limit".
+BUGGY_RTL_SDR = """\
+import sys, time
+from pathlib import Path
+args = sys.argv[1:]
+Path(args[-1]).with_suffix(".argv").write_text(" ".join(args))
+left = 2 * int(args[args.index("-n") + 1])
+block = 262144
+with open(args[-1], "ab") as out:
+    while True:
+        if 0 < left < block:
+            out.write(bytes(left))
+            break
+        out.write(bytes(block))
+        out.flush()
+        if left > 0:
+            left -= block
+        if left == 0:
+            time.sleep(0.01)
+"""
+
+
+def test_iq_requests_an_extra_sample_when_rtl_sdr_would_not_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = _program(tmp_path, "rtl_sdr", BUGGY_RTL_SDR)
+    monkeypatch.setattr(followup, "find_tool", lambda _name: executable)
+    monkeypatch.setattr(followup, "IQ_STOP_MARGIN_S", 5)
+    with closing(store.connect(":memory:")) as conn:
+        result = followup.capture_iq(
+            conn, tmp_path / "raw", followup.IQSettings(929_612_500, 1, 131_072)
+        )
+    assert (result["status"], result["note"]) == ("ok", None)
+    assert result["bytes"] == 262_144
+    argv = (tmp_path / "raw" / "iq-1.partial.argv").read_text().split()
+    assert argv[argv.index("-n") + 1] == "131073"
+    assert Path(result["artifact"]).name == "iq-1.cu8"
+
+
+def test_iq_stops_rtl_sdr_that_runs_past_its_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = _program(tmp_path, "rtl_sdr", "import time\ntime.sleep(60)\n")
+    monkeypatch.setattr(followup, "find_tool", lambda _name: executable)
+    monkeypatch.setattr(followup, "IQ_STOP_MARGIN_S", 0)
+    started = time.monotonic()
+    with closing(store.connect(":memory:")) as conn:
+        result = followup.capture_iq(
+            conn, tmp_path, followup.IQSettings(929_612_500, 1, 4)
+        )
+    assert time.monotonic() - started < 10
+    assert result["status"] == "failed"
+    assert result["note"] == "rtl_sdr did not stop after 1 s"
+    assert Path(result["artifact"]).name == "iq-1.partial.cu8"
+
+
+def test_iq_publishes_on_filesystems_without_hard_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = _program(
+        tmp_path,
+        "rtl_sdr",
+        "import sys\nfrom pathlib import Path\n"
+        "Path(sys.argv[-1]).write_bytes(bytes(8))\n",
+    )
+    monkeypatch.setattr(followup, "find_tool", lambda _name: executable)
+
+    def no_links(*_args: object) -> None:
+        raise OSError(errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(followup.os, "link", no_links)
+    with closing(store.connect(":memory:")) as conn:
+        result = followup.capture_iq(
+            conn, tmp_path, followup.IQSettings(929_612_500, 1, 4)
+        )
+    assert result["status"] == "ok"
+    assert Path(result["artifact"]) == tmp_path.resolve() / "iq-1.cu8"
+    assert Path(result["artifact"]).read_bytes() == bytes(8)
+    assert not (tmp_path / "iq-1.partial.cu8").exists()
+
+
 def test_followup_report_links_adsb_weather_and_external_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -279,3 +482,117 @@ print(json.dumps({'model': 'Weather sensor', 'id': 12, 'freq': 433.92,
     assert findings["rtl_433"]["data"]["temperature_C"] == 11
     assert findings["external"]["capture_run_id"] == iq_run
     assert findings["external"]["data"] == payload[0]
+
+
+def test_report_finds_each_peak_bin_by_window_and_frequency() -> None:
+    with closing(store.connect(":memory:")) as conn:
+        plan = " ".join(
+            row["detail"]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT MIN(b.ts) FROM sweep_bins b"
+                " WHERE b.run_id = 1 AND b.freq_hz = 2 AND b.window_id IS 3"
+            )
+        )
+    assert "sweep_bins_window_freq (window_id=? AND freq_hz=?)" in plan
+
+
+def test_migrated_survey_gains_the_report_indexes(tmp_path: Path) -> None:
+    db = tmp_path / "survey.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript(store.SCHEMA)
+        conn.executescript("""
+            ALTER TABLE runs ADD COLUMN parent_id INTEGER REFERENCES runs(id);
+            ALTER TABLE runs ADD COLUMN import_key TEXT;
+            ALTER TABLE sweep_bins ADD COLUMN window_id INTEGER;
+            ALTER TABLE signals ADD COLUMN window_id INTEGER;
+            CREATE INDEX sweep_bins_window ON sweep_bins(window_id);
+            CREATE UNIQUE INDEX runs_import_key ON runs(import_key);
+        """)
+    store.prepare(db)
+    with closing(store.connect_read_only(db)) as conn:
+        names = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema")}
+    assert {"sweep_bins_window_freq", "ism_events_run", "observations_run"} <= names
+    assert "sweep_bins_window" not in names
+
+
+def test_second_carrier_in_a_window_starts_its_own_cluster() -> None:
+    def window(ts: str, *signals: Signal) -> SweepWindow:
+        bins = tuple(Bin(ts, item.peak_hz, item.peak_db) for item in signals)
+        return SweepWindow(ts, ts, 2500, 1, ((929_000_000, 930_000_000),), bins)
+
+    wide = Signal(929_600_000, 929_700_000, 929_650_000, -45, -75, None)
+    left = Signal(929_610_000, 929_615_000, 929_612_500, -50, -75, None)
+    right = Signal(929_685_000, 929_690_000, 929_687_500, -52, -75, None)
+    with closing(store.connect(":memory:")) as conn:
+        run = store.start_run(conn, "sweep", {})
+        with conn:
+            store.add_window(conn, run, 1, window("2026-12-15T00:00:00Z", wide), [wide])
+            store.add_window(
+                conn, run, 2, window("2026-12-15T00:00:10Z", left, right), [left, right]
+            )
+        store.finish_run(conn, run, "ok")
+        data = survey_report.build(conn, run, None)
+    assert data["total_signals"] == 2
+    lone = data["signals"][1]
+    assert lone["peak_hz"] == 929_687_500
+    assert (lone["seen"], lone["sampled"]) == (1, 2)
+
+
+def test_survey_report_lists_sigidwiki_candidates_and_bands(tmp_path: Path) -> None:
+    path = tmp_path / "saved.csv"
+    path.write_text(_hop(24, 929_000_000, 4) + _hop(26, 929_000_000, 4))
+    paging = sigid.SigEntry(
+        "Paging",
+        "https://example.test/paging",
+        (929_004_000,),
+        None,
+        None,
+        None,
+        "",
+        "",
+        "",
+        "",
+    )
+    with closing(store.connect(":memory:")) as conn:
+        survey.import_sweep(conn, path, tmp_path / "raw", engine="rtl_power")
+        text = report.render(conn, entries=[paging])
+    assert "sigidwiki candidates" in text
+    assert "== Sigidwiki candidate references ==" in text
+    assert "[1] 929.004000 MHz" in text
+    assert "  Paging (" in text
+    assert "== Signals per band ==" in text
+
+
+def test_run_report_caps_linked_observations(tmp_path: Path) -> None:
+    db = tmp_path / "survey.db"
+    with closing(store.connect(db)) as conn:
+        parent = store.start_run(conn, "survey", {})
+        listener = store.start_run(conn, "ism", {}, parent_id=parent)
+        for second in range(50):
+            store.add_ism_event(
+                conn,
+                listener,
+                IsmEvent(
+                    f"2026-12-15T00:00:{second:02d}Z",
+                    "Weather sensor",
+                    "12",
+                    None,
+                    433.92,
+                    None,
+                    None,
+                    "{}",
+                ),
+            )
+        store.record_observations(
+            conn, "external", "pager", [{"protocol": "FLEX"}], capture_run_id=parent
+        )
+        capped = survey_report.build(conn, parent, 5)
+        everything = survey_report.build(conn, parent, None)
+    assert capped["total_observations"] == everything["total_observations"] == 51
+    assert [item["source"] for item in capped["observations"]] == [
+        "external",
+        *["rtl_433"] * 4,
+    ]
+    assert len(everything["observations"]) == 51
+    assert "  46 more not shown (use --all-signals)" in report.render_capture(capped)
+    assert "more not shown" not in report.render_capture(everything)

@@ -32,14 +32,108 @@ def _mhz(hz: float) -> str:
     return f"{hz / 1e6:.3f}"
 
 
+def _candidates(
+    signals: Sequence[tuple[float, float]], entries: Sequence[SigEntry]
+) -> tuple[list[str], list[str]]:
+    """Return a reference cell per (peak, width) signal and the reference lines."""
+    cells: list[str] = []
+    references: list[str] = []
+    for index, (peak_hz, width_hz) in enumerate(signals, 1):
+        matches = sigid.candidates(peak_hz, entries, width_hz, 3)
+        if not matches:
+            cells.append("")
+            continue
+        reference = f"[{index}]"
+        cells.append(reference)
+        references.append(f"{reference} {peak_hz / 1e6:.6f} MHz")
+        references.extend(
+            f"  {m.entry.name} ({sigid.match_detail(m)}) {m.entry.url}" for m in matches
+        )
+    return cells, references
+
+
+def _band_counts(rows: Sequence[tuple[str | None, int]]) -> list[str]:
+    table = [(band or "? (unallocated in table)", count) for band, count in rows]
+    return ["", "== Signals per band ==", *_table(["band", "signals"], table)]
+
+
 def _verification(item: dict[str, Any]) -> str:
     if item["verification_sampled"]:
         return f"{item['verification_seen']}/{item['verification_sampled']}"
     return "outside coverage" if item["verification_outside_coverage"] else ""
 
 
-def render_capture(data: dict[str, Any]) -> str:
-    """Render per-window activity and any linked decoder observations."""
+def _activity_lines(
+    signals: Sequence[dict[str, Any]], entries: Sequence[SigEntry]
+) -> tuple[list[str], list[str]]:
+    """Return the per-signal activity table and any sigidwiki references."""
+    if not signals:
+        return [], []
+    headers = [
+        "peak MHz",
+        "detected span MHz",
+        "seen/sampled",
+        "verification",
+        "above floor",
+        "first detected (UTC)",
+        "last detected (UTC)",
+        "likely band (US)",
+    ]
+    rows: list[tuple[object, ...]] = [
+        (
+            f"{item['peak_hz'] / 1e6:.6f}",
+            f"{item['low_hz'] / 1e6:.6f}-{item['high_hz'] / 1e6:.6f}",
+            f"{item['seen']}/{item['sampled']}",
+            _verification(item),
+            f"{item['above_floor_db']:.1f}",
+            item["first_seen"],
+            item["last_seen"],
+            item["band"] or "?",
+        )
+        for item in signals
+    ]
+    references: list[str] = []
+    if entries:
+        cells, references = _candidates(
+            [(item["peak_hz"], item["high_hz"] - item["low_hz"]) for item in signals],
+            entries,
+        )
+        headers.append("sigidwiki candidates")
+        rows = [(*row, cell) for row, cell in zip(rows, cells, strict=True)]
+    return _table(headers, rows), references
+
+
+def _observation_lines(data: dict[str, Any]) -> list[str]:
+    if not data["observations"]:
+        return []
+    lines = ["", "== Linked observations =="]
+    for item in data["observations"]:
+        payload = item["data"]
+        frequency = payload.get("frequency_hz")
+        frequency_text = (
+            f"{frequency / 1e6:g} MHz" if isinstance(frequency, (int, float)) else None
+        )
+        fields = (
+            frequency_text,
+            *(payload.get(key) for key in ("protocol", "evidence", "reference")),
+        )
+        detail = " · ".join(str(value) for value in fields if value)
+        lines.append(
+            f"  {item['source']} {item['kind']} {item['key'] or ''}"
+            f" (capture {item['capture_run_id'] or item['run_id']})  {detail}"
+        )
+        if summary := payload.get("summary"):
+            lines.append(f"    {summary}")
+    if hidden := data["total_observations"] - len(data["observations"]):
+        lines.append(f"  {hidden} more not shown (use --all-signals)")
+    return lines
+
+
+def render_capture(data: dict[str, Any], entries: Sequence[SigEntry] = ()) -> str:
+    """Render per-window activity and any linked decoder observations.
+
+    ``entries`` (from ``sigid.load``) adds candidate identifications per signal.
+    """
     windows = data["windows"]
     incomplete = sum(not window["complete"] for window in windows)
     lines = [
@@ -51,60 +145,19 @@ def render_capture(data: dict[str, Any]) -> str:
     ]
     if data["note"]:
         lines.append(data["note"])
-    if data["signals"]:
-        rows = [
-            (
-                f"{item['peak_hz'] / 1e6:.6f}",
-                f"{item['low_hz'] / 1e6:.6f}-{item['high_hz'] / 1e6:.6f}",
-                f"{item['seen']}/{item['sampled']}",
-                _verification(item),
-                f"{item['above_floor_db']:.1f}",
-                item["first_seen"],
-                item["last_seen"],
-                item["band"] or "?",
-            )
-            for item in data["signals"]
-        ]
-        lines.extend(
-            _table(
-                [
-                    "peak MHz",
-                    "detected span MHz",
-                    "seen/sampled",
-                    "verification",
-                    "above floor",
-                    "first detected (UTC)",
-                    "last detected (UTC)",
-                    "likely band (US)",
-                ],
-                rows,
-            )
-        )
+    activity, references = _activity_lines(data["signals"], entries)
+    lines += activity
     for run in data["runs"]:
         artifact = run["params"].get("artifact")
         if artifact:
             lines.append(f"  Run {run['id']} recording  {artifact}")
-    if data["observations"]:
-        lines.extend(("", "== Linked observations =="))
-        for item in data["observations"]:
-            payload = item["data"]
-            frequency = payload.get("frequency_hz")
-            frequency_text = (
-                f"{frequency / 1e6:g} MHz"
-                if isinstance(frequency, (int, float))
-                else None
-            )
-            fields = (
-                frequency_text,
-                *(payload.get(key) for key in ("protocol", "evidence", "reference")),
-            )
-            detail = " · ".join(str(value) for value in fields if value)
-            lines.append(
-                f"  {item['source']} {item['kind']} {item['key'] or ''}"
-                f" (capture {item['capture_run_id'] or item['run_id']})  {detail}"
-            )
-            if summary := payload.get("summary"):
-                lines.append(f"    {summary}")
+    if references:
+        lines += ["", "== Sigidwiki candidate references ==", *references]
+    if data["signals_per_band"]:
+        lines += _band_counts(
+            [(row["band"], row["signals"]) for row in data["signals_per_band"]]
+        )
+    lines += _observation_lines(data)
     return "\n".join(lines)
 
 
@@ -162,7 +215,8 @@ def _signals(
         return [
             "",
             render_capture(
-                survey_report.build(conn, scope["parent_id"] or run["id"], top)
+                survey_report.build(conn, scope["parent_id"] or run["id"], top),
+                entries,
             ),
         ]
     count = conn.execute(
@@ -181,41 +235,32 @@ def _signals(
         ),
     ]
     headers = ["peak MHz", "width kHz", "dB", "above floor", "likely band (US)"]
-    if entries:
-        headers.append("sigidwiki candidates")
-    table_rows = []
-    references = []
-    for r in rows:
-        width_hz = r["high_hz"] - r["low_hz"]
-        row = (
+    table_rows: list[tuple[object, ...]] = [
+        (
             _mhz(r["peak_hz"]),
-            f"{width_hz / 1e3:.0f}",
+            f"{(r['high_hz'] - r['low_hz']) / 1e3:.0f}",
             f"{r['peak_db']:.1f}",
             f"{r['snr_db']:.1f}",
             r["band"] or "?",
         )
-        if entries:
-            matches = sigid.candidates(r["peak_hz"], entries, width_hz, 3)
-            reference = f"[{len(table_rows) + 1}]" if matches else ""
-            row = (*row, reference)
-            if matches:
-                references.append(f"{reference} {r['peak_hz'] / 1e6:.6f} MHz")
-                references.extend(
-                    f"  {m.entry.name} ({sigid.match_detail(m)}) {m.entry.url}"
-                    for m in matches
-                )
-        table_rows.append(row)
+        for r in rows
+    ]
+    references: list[str] = []
+    if entries:
+        cells, references = _candidates(
+            [(r["peak_hz"], r["high_hz"] - r["low_hz"]) for r in rows], entries
+        )
+        headers.append("sigidwiki candidates")
+        table_rows = [(*row, cell) for row, cell in zip(table_rows, cells, strict=True)]
     out += _table(headers, table_rows)
     if references:
         out += ["", "== Sigidwiki candidate references ==", *references]
     by_band = conn.execute(
-        "SELECT COALESCE(band, '? (unallocated in table)') AS band, COUNT(*) AS n"
-        " FROM signals WHERE run_id = ? GROUP BY 1 ORDER BY n DESC",
+        "SELECT band, COUNT(*) AS n FROM signals WHERE run_id = ?"
+        " GROUP BY band ORDER BY n DESC",
         (run["id"],),
     ).fetchall()
-    out += ["", "== Signals per band =="]
-    out += _table(["band", "signals"], [tuple(r) for r in by_band])
-    return out
+    return out + _band_counts([tuple(r) for r in by_band])
 
 
 def _observations(conn: sqlite3.Connection) -> list[str]:
